@@ -115,11 +115,14 @@ The MCP **transport** decides how config reaches the server — same values, dif
 
 | Setting | stdio env | remote header |
 |---|---|---|
+| AI Search Provider | `GROK_SEARCH_AI_PROVIDER` | `X-Grok-AI-Provider` |
+| TokenHub API key (DeepSeek) | `TOKENHUB_API_KEY` | `X-TokenHub-Api-Key` |
 | Grok API key | `GROK_SEARCH_API_KEY` | `X-Grok-Api-Key` |
 | Grok gateway URL | `GROK_SEARCH_URL` | `X-Grok-Base-Url` |
 | Grok model | `GROK_SEARCH_MODEL` | `X-Grok-Model` |
 | Upstream conversation ID | `GROK_SEARCH_SESSION_ID` | `X-Grok-Session-Id` |
 | Grok reasoning effort | `GROK_SEARCH_REASONING_EFFORT` | `X-Grok-Reasoning-Effort` |
+| OpenAI-compatible API key | `OPENAI_COMPATIBLE_API_KEY` | `X-Openai-Compatible-Api-Key` |
 | Tavily API key | `TAVILY_API_KEY` | `X-Tavily-Api-Key` |
 | Firecrawl API key | `FIRECRAWL_API_KEY` | `X-Firecrawl-Api-Key` |
 | TinyFish API key | `TINYFISH_API_KEY` | `X-Tinyfish-Api-Key` |
@@ -259,10 +262,12 @@ unchanged (pure stdio, no HTTP dependencies linked in).
 request carries the caller's own keys as headers, so many users can share one endpoint and
 each pays with their own keys:
 
-- `X-Grok-Api-Key`, `X-Tavily-Api-Key`, `X-Firecrawl-Api-Key` (optional `X-GitHub-Token`)
-- Optional non‑secret overrides: `X-Grok-Base-Url` (gateway), `X-Grok-Model` (model name, since model ids are gateway‑specific), `X-Grok-Reasoning-Effort` (`low`/`medium`/`high`/`xhigh`)
+- `X-Grok-Api-Key`, `X-TokenHub-Api-Key`, `X-Openai-Compatible-Api-Key`, `X-Tavily-Api-Key`, `X-Firecrawl-Api-Key` (optional `X-GitHub-Token`)
+- `X-Grok-AI-Provider` selects the AI Search Provider per request (`deepseek` | `grok` | `openai_compatible`; absent → the operator's `GROK_SEARCH_AI_PROVIDER`, default `deepseek`); an invalid value is rejected with `400`
+- Optional non‑secret overrides: `X-Grok-Base-Url` (Grok gateway), `X-Grok-Model` (Grok model name, since model ids are gateway‑specific), `X-Grok-Reasoning-Effort` (`low`/`medium`/`high`/`xhigh`, shared across providers)
 
-This cuts both ways: setting `TAVILY_API_KEY` / `FIRECRAWL_API_KEY` in the **server's** own
+This cuts both ways: setting `TAVILY_API_KEY` / `FIRECRAWL_API_KEY` / `TOKENHUB_API_KEY` /
+`GROK_SEARCH_API_KEY` / `OPENAI_COMPATIBLE_API_KEY` in the **server's** own
 environment (compose file, `.env`, systemd unit) has no effect — those are stripped from every
 per‑request config, so requests that don't carry the header run with no source fallback at all.
 The server logs a warning at startup for each such variable it finds.
@@ -270,8 +275,12 @@ The server logs a warning at startup for each such variable it finds.
 A missing required key returns `401` (fail‑closed); OAuth is rejected on this transport
 (stdio only). The operator sets the default Grok‑compatible gateway via `GROK_SEARCH_URL`
 (default `https://api.x.ai`), and callers may point at any other Grok‑compatible gateway with an
-`X-Grok-Base-Url` header (any public gateway is honored; internal/private addresses are rejected).
-The remote transport uses the Grok **Responses** API only; the OpenAI-compatible chat-completions transport is stdio-only.
+`X-Grok-Base-Url` header (any public gateway is honored; internal/private addresses are rejected;
+Grok selection only — the header is inert under DeepSeek and OpenAI-compatible selection).
+TokenHub and OpenAI-compatible endpoints and models stay operator‑fixed: there is deliberately
+no header that could redirect a credentialed request to a caller-chosen host or model. The cached‑source
+namespace (`get_sources` continuation) is partitioned per tenant by the selected provider and its
+effective credential/endpoint, so tenants never read each other's sessions.
 
 **No local build needed.** Every release ships ready‑to‑run server artifacts for Linux
 `x86_64` + `aarch64` (static musl) — ideal for low‑RAM/small‑disk boards where a native
