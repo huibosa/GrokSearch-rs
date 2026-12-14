@@ -289,6 +289,41 @@ async fn wire_fails_embedded_http_200_errors_without_leaking_the_key() {
     server.join().unwrap();
 }
 
+// The adapter-error redaction path must redact every configured TokenHub key,
+// not only keyring entry zero: an upstream error can echo whichever key it saw
+// (or any other entry), so a multi-key ring cannot leak through this path.
+#[tokio::test]
+async fn wire_fails_embedded_errors_without_leaking_non_current_keyring_entries() {
+    let body = json!({
+        "type": "error",
+        "error": {
+            "type": "api_error",
+            "message": "rejected th-first-secret and th-second-secret: backend down"
+        }
+    });
+    let (url, server) = gateway(vec![(200, body)]);
+    let provider = DeepSeekProvider::new(
+        url,
+        // A multi-entry TokenHub keyring: whichever key signed the request,
+        // the error text names both.
+        "th-first-secret,th-second-secret",
+        "deepseek/deepseek-flash",
+        Duration::from_secs(5),
+    );
+    let error = provider
+        .search(&sample_request())
+        .await
+        .expect_err("embedded HTTP-200 errors are provider failures");
+    assert!(error.to_string().contains("backend down"), "{error}");
+    assert!(error.to_string().contains("<REDACTED>"), "{error}");
+    assert!(
+        !error.to_string().contains("th-first-secret")
+            && !error.to_string().contains("th-second-secret"),
+        "a configured keyring entry leaked through the adapter-error path: {error}"
+    );
+    server.join().unwrap();
+}
+
 // Grok-specific settings (model, endpoint, session, web-search and X-search
 // toggles, OAuth mode) have no effect under DeepSeek selection: the request
 // goes to the TokenHub endpoint with the TokenHub model and the documented

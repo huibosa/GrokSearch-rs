@@ -93,16 +93,34 @@ impl DeepSeekProvider {
         // so they go through the same secret redaction as wire failures.
         match parse_deepseek_messages(&raw) {
             Ok(response) => Ok(response),
-            Err(err) => {
-                let token = tokio::time::timeout_at(deadline, self.credential.bearer_token_at(0))
-                    .await
-                    .ok()
-                    .and_then(|result| result.ok());
-                Err(match token {
-                    Some(token) => crate::providers::http::redact_ai_error(err, &[token], None),
-                    None => err,
-                })
-            }
+            Err(err) => Err(crate::providers::http::redact_ai_error(
+                err,
+                &configured_tokens(self.credential.as_ref(), deadline).await,
+                None,
+            )),
         }
     }
+}
+
+/// Best-effort resolution of every configured TokenHub credential within the
+/// caller's deadline. An error surfaced after the wire call succeeded may echo
+/// any configured keyring entry, not only the one that signed the request, so
+/// redaction has to see them all — exactly like the wire path does. Entries
+/// that fail to resolve are skipped: an unresolved key was never sent, so it
+/// cannot have been echoed, and a fully empty set leaves the error text
+/// untouched (redaction without tokens is the identity).
+async fn configured_tokens(
+    credential: &dyn CredentialProvider,
+    deadline: tokio::time::Instant,
+) -> Vec<String> {
+    let count = credential.credential_count().max(1);
+    let mut tokens = Vec::with_capacity(count);
+    for index in 0..count {
+        if let Ok(Ok(token)) =
+            tokio::time::timeout_at(deadline, credential.bearer_token_at(index)).await
+        {
+            tokens.push(token);
+        }
+    }
+    tokens
 }
