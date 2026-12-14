@@ -557,30 +557,50 @@ fn build_providers_with_grok(
     })
 }
 
-/// Non-reversible per-tenant namespace tag derived from the caller's primary
-/// key. Cache entries are stored under `tag:session_id` so one tenant can never
-/// read another tenant's cached `get_sources` pages on the shared HTTP process.
-/// For stdio (a single process key) the tag is constant, so behavior is
-/// unchanged. The gateway URL is part of the hash material: with arbitrary
-/// public gateways two tenants on different gateways may present the same
-/// opaque key string, and they must not share a cache namespace. Uses a
-/// SHA-256 prefix — never any fragment of the raw key. Explicit upstream
-/// conversation IDs also partition the namespace; continuation calls must use
-/// the same ID as the original search.
+/// Non-reversible per-tenant namespace tag derived from the SELECTED AI
+/// Search Provider's identity, effective credential, and effective endpoint.
+/// Cache entries are stored under `tag:session_id` so one tenant can never
+/// read another tenant's cached `get_sources` pages on the shared HTTP
+/// process. Unselected providers' credentials never touch the partition:
+/// adding or removing a foreign key must not reshuffle a tenant's namespace.
+/// Likewise inert-per-selection settings stay out: a Grok conversation ID
+/// partitions only Grok / OpenAI-compatible tenants (the selected providers
+/// that actually forward it), never a DeepSeek tenant. For stdio (a single
+/// process key) the tag is constant, so behavior is unchanged. The endpoint is
+/// part of the hash material because with arbitrary public gateways two
+/// tenants on different gateways may present the same opaque key string and
+/// must not share a namespace. Uses a SHA-256 prefix — never any fragment of
+/// the raw key.
 fn tenant_tag(config: &Config) -> String {
-    let key = config
-        .grok_api_key
-        .as_deref()
-        .or(config.openai_compatible_api_key.as_deref())
-        .unwrap_or("");
+    let (endpoint, key, session): (&str, &str, &str) = match config.ai_provider {
+        AiProviderKind::Deepseek => (
+            config.tokenhub_api_url.as_str(),
+            config.tokenhub_api_key.as_deref().unwrap_or(""),
+            // Grok conversation IDs are inert under DeepSeek selection.
+            "",
+        ),
+        AiProviderKind::Grok => (
+            config.grok_api_url.as_str(),
+            config.grok_api_key.as_deref().unwrap_or(""),
+            config.grok_session_id.as_deref().unwrap_or(""),
+        ),
+        AiProviderKind::OpenAiCompatible => (
+            config.openai_compatible_api_url.as_deref().unwrap_or(""),
+            config.openai_compatible_api_key.as_deref().unwrap_or(""),
+            // The compat transport also forwards the conversation header, so
+            // the ID partitions here exactly as it does for Grok.
+            config.grok_session_id.as_deref().unwrap_or(""),
+        ),
+    };
     if key.is_empty() {
         return "anon".to_string();
     }
     let material = format!(
-        "{}\n{}\n{}",
-        config.grok_api_url,
+        "{}\n{}\n{}\n{}",
+        config.ai_provider.as_str(),
+        endpoint,
         key,
-        config.grok_session_id.as_deref().unwrap_or("")
+        session
     );
     let digest = ring::digest::digest(&ring::digest::SHA256, material.as_bytes());
     digest.as_ref()[..8]
@@ -4594,5 +4614,152 @@ mod request_scope_tests {
             ("GROK_SEARCH_URL", "https://api.x.ai"),
         ]);
         assert_eq!(tenant_tag(&on_xai), tenant_tag(&again));
+    }
+
+    #[test]
+    fn tenant_tag_partitions_by_selected_provider_identity() {
+        // The selected provider identity is part of the namespace: the same
+        // credential string on the same endpoint must not let one provider's
+        // tenants read another provider's cached sessions.
+        let deepseek = Config::from_env_map([
+            ("GROK_SEARCH_AI_PROVIDER", "deepseek"),
+            ("TOKENHUB_API_KEY", "same-key"),
+            ("TOKENHUB_API_URL", "https://relay.example"),
+        ]);
+        let compat = Config::from_env_map([
+            ("GROK_SEARCH_AI_PROVIDER", "openai_compatible"),
+            ("OPENAI_COMPATIBLE_API_KEY", "same-key"),
+            ("OPENAI_COMPATIBLE_API_URL", "https://relay.example/v1"),
+        ]);
+        assert_ne!(
+            tenant_tag(&deepseek),
+            tenant_tag(&compat),
+            "selected provider identity must partition the namespace"
+        );
+    }
+
+    #[test]
+    fn tenant_tag_ignores_unselected_credentials() {
+        // Only the SELECTED provider's credential and endpoint partition the
+        // cache. Unselected credentials must not: adding a Grok key must not
+        // reshuffle a DeepSeek tenant's namespace (and vice versa).
+        let deepseek = Config::from_env_map([
+            ("GROK_SEARCH_AI_PROVIDER", "deepseek"),
+            ("TOKENHUB_API_KEY", "th-key"),
+        ]);
+        let deepseek_with_grok = Config::from_env_map([
+            ("GROK_SEARCH_AI_PROVIDER", "deepseek"),
+            ("TOKENHUB_API_KEY", "th-key"),
+            ("GROK_SEARCH_API_KEY", "xai-unselected"),
+        ]);
+        assert_eq!(
+            tenant_tag(&deepseek),
+            tenant_tag(&deepseek_with_grok),
+            "an unselected Grok key must not affect the DeepSeek partition"
+        );
+
+        let compat = Config::from_env_map([
+            ("GROK_SEARCH_AI_PROVIDER", "openai_compatible"),
+            ("OPENAI_COMPATIBLE_API_URL", "https://compat.example/v1"),
+            ("OPENAI_COMPATIBLE_API_KEY", "sk-key"),
+        ]);
+        let compat_with_grok = Config::from_env_map([
+            ("GROK_SEARCH_AI_PROVIDER", "openai_compatible"),
+            ("OPENAI_COMPATIBLE_API_URL", "https://compat.example/v1"),
+            ("OPENAI_COMPATIBLE_API_KEY", "sk-key"),
+            ("GROK_SEARCH_API_KEY", "xai-unselected"),
+        ]);
+        assert_eq!(
+            tenant_tag(&compat),
+            tenant_tag(&compat_with_grok),
+            "an unselected Grok key must not affect the compat partition"
+        );
+
+        let grok = Config::from_env_map([
+            ("GROK_SEARCH_AI_PROVIDER", "grok"),
+            ("GROK_SEARCH_API_KEY", "xai-key"),
+        ]);
+        let grok_with_tokenhub = Config::from_env_map([
+            ("GROK_SEARCH_AI_PROVIDER", "grok"),
+            ("GROK_SEARCH_API_KEY", "xai-key"),
+            ("TOKENHUB_API_KEY", "th-unselected"),
+        ]);
+        assert_eq!(
+            tenant_tag(&grok),
+            tenant_tag(&grok_with_tokenhub),
+            "an unselected TokenHub key must not affect the Grok partition"
+        );
+    }
+
+    #[test]
+    fn tenant_tag_partitions_by_selected_provider_endpoint_and_key() {
+        // The selected provider's effective endpoint AND credential partition:
+        // different TokenHub keys or endpoints never share a namespace, and
+        // the same pair stays stable so get_sources continuation works.
+        let a = Config::from_env_map([
+            ("GROK_SEARCH_AI_PROVIDER", "deepseek"),
+            ("TOKENHUB_API_KEY", "th-first"),
+            ("TOKENHUB_API_URL", "https://tokenhub-a.example"),
+        ]);
+        let b = Config::from_env_map([
+            ("GROK_SEARCH_AI_PROVIDER", "deepseek"),
+            ("TOKENHUB_API_KEY", "th-second"),
+            ("TOKENHUB_API_URL", "https://tokenhub-a.example"),
+        ]);
+        let c = Config::from_env_map([
+            ("GROK_SEARCH_AI_PROVIDER", "deepseek"),
+            ("TOKENHUB_API_KEY", "th-first"),
+            ("TOKENHUB_API_URL", "https://tokenhub-b.example"),
+        ]);
+        let again = Config::from_env_map([
+            ("GROK_SEARCH_AI_PROVIDER", "deepseek"),
+            ("TOKENHUB_API_KEY", "th-first"),
+            ("TOKENHUB_API_URL", "https://tokenhub-a.example"),
+        ]);
+        assert_ne!(tenant_tag(&a), tenant_tag(&b), "key must partition");
+        assert_ne!(tenant_tag(&a), tenant_tag(&c), "endpoint must partition");
+        assert_eq!(
+            tenant_tag(&a),
+            tenant_tag(&again),
+            "same key + endpoint stays stable"
+        );
+    }
+
+    #[test]
+    fn tenant_tag_ignores_grok_session_ids_under_deepseek_selection() {
+        // Grok conversation IDs are inert under DeepSeek selection (the
+        // provider never forwards them), so they must not reshuffle the
+        // DeepSeek tenant namespace either.
+        let plain = Config::from_env_map([
+            ("GROK_SEARCH_AI_PROVIDER", "deepseek"),
+            ("TOKENHUB_API_KEY", "th-key"),
+        ]);
+        let with_session = Config::from_env_map([
+            ("GROK_SEARCH_AI_PROVIDER", "deepseek"),
+            ("TOKENHUB_API_KEY", "th-key"),
+            ("GROK_SEARCH_SESSION_ID", "some-conversation"),
+        ]);
+        assert_eq!(
+            tenant_tag(&plain),
+            tenant_tag(&with_session),
+            "a Grok session ID must not affect the DeepSeek partition"
+        );
+        // ... while under Grok selection the conversation ID still partitions
+        // (it is an effective credential of the selected provider).
+        let grok_a = Config::from_env_map([
+            ("GROK_SEARCH_AI_PROVIDER", "grok"),
+            ("GROK_SEARCH_API_KEY", "xai-key"),
+            ("GROK_SEARCH_SESSION_ID", "one"),
+        ]);
+        let grok_b = Config::from_env_map([
+            ("GROK_SEARCH_AI_PROVIDER", "grok"),
+            ("GROK_SEARCH_API_KEY", "xai-key"),
+            ("GROK_SEARCH_SESSION_ID", "two"),
+        ]);
+        assert_ne!(
+            tenant_tag(&grok_a),
+            tenant_tag(&grok_b),
+            "a Grok conversation ID must still partition Grok tenants"
+        );
     }
 }
