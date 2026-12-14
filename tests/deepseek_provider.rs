@@ -384,7 +384,10 @@ async fn wire_keeps_non_auth_statuses_as_provider_failures() {
 // succeed.
 #[tokio::test]
 async fn wire_still_rotates_keys_on_http_401() {
-    let (url, server) = gateway(vec![(401, json!({"error": "bad key"})), (200, happy_response())]);
+    let (url, server) = gateway(vec![
+        (401, json!({"error": "bad key"})),
+        (200, happy_response()),
+    ]);
     let provider = DeepSeekProvider::new(
         url,
         "th-first,th-second",

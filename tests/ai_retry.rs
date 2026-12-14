@@ -268,10 +268,16 @@ async fn bearer_transports_keep_http_401_403_as_provider_failures() {
         for chat in [false, true] {
             let (base, _log) = spawn_mock_server(vec![(status, "{}")]);
             let error = if chat {
-                OpenAICompatProvider::new(base, "only-key", "grok-test", true, Duration::from_secs(2))
-                    .search(&request())
-                    .await
-                    .unwrap_err()
+                OpenAICompatProvider::new(
+                    base,
+                    "only-key",
+                    "grok-test",
+                    true,
+                    Duration::from_secs(2),
+                )
+                .search(&request())
+                .await
+                .unwrap_err()
             } else {
                 GrokResponsesProvider::new(base, "only-key", true, false, Duration::from_secs(2))
                     .search(&request())
