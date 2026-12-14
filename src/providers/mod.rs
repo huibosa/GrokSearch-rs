@@ -1,3 +1,4 @@
+pub mod deepseek;
 pub mod exa;
 pub mod firecrawl;
 pub mod grok;

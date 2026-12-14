@@ -4,10 +4,11 @@ use std::time::Duration;
 
 use serde::Deserialize;
 
-/// The explicitly selected AI Search Provider. Operator-facing values are
-/// exactly `deepseek`, `grok`, and `openai_compatible` (`as_str`); `deepseek`
-/// is the default. Selection is never inferred from which credentials are
-/// configured — see `GROK_SEARCH_AI_PROVIDER`.
+/// The AI Search Provider that serves model-mediated search: an explicit
+/// operator selection, never inferred from which credentials happen to be
+/// present. External values (`GROK_SEARCH_AI_PROVIDER` / TOML `ai_provider`)
+/// are exactly `deepseek` | `grok` | `openai_compatible`; `deepseek` (DeepSeek
+/// OEM via TokenHub Messages) is the default.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum AiProviderKind {
     #[default]
@@ -95,8 +96,15 @@ pub struct Config {
     pub openai_compatible_api_url: Option<String>,
     pub openai_compatible_api_key: Option<String>,
     pub openai_compatible_model: Option<String>,
-    pub tokenhub_api_url: String,
+    /// TokenHub API key for the DeepSeek OEM Messages integration
+    /// (`TOKENHUB_API_KEY`). Required when `ai_provider = "deepseek"`;
+    /// irrelevant otherwise.
     pub tokenhub_api_key: Option<String>,
+    /// TokenHub API base; the DeepSeek provider posts to `{base}/v1/messages`.
+    pub tokenhub_api_url: String,
+    /// TokenHub DeepSeek model (default: the quality-first configuration the
+    /// experiments selected). TokenHub-specific so future TokenHub model IDs
+    /// never overload Grok model settings.
     pub tokenhub_model: String,
     pub github_token: Option<String>,
     pub source_max_answers: usize,
@@ -509,15 +517,15 @@ impl Config {
                 .get("OPENAI_COMPATIBLE_MODEL")
                 .cloned()
                 .filter(|v| !v.is_empty()),
-            tokenhub_api_url: normalize_plain_base(&get(
-                &map,
-                "TOKENHUB_API_URL",
-                "https://tokenhub.tencentmaas.com/v1",
-            )),
             tokenhub_api_key: map
                 .get("TOKENHUB_API_KEY")
                 .cloned()
-                .filter(|value| !value.trim().is_empty()),
+                .filter(|v| !v.trim().is_empty()),
+            tokenhub_api_url: normalize_tokenhub_base(&get(
+                &map,
+                "TOKENHUB_API_URL",
+                "https://tokenhub.tencentmaas.com",
+            )),
             tokenhub_model: get(&map, "TOKENHUB_MODEL", "deepseek/deepseek-flash"),
             github_token: map.get("GITHUB_TOKEN").cloned().filter(|v| !v.is_empty()),
             source_max_answers: usize_value(&map, "GROK_SEARCH_SOURCE_MAX_ANSWERS", 5),
@@ -680,30 +688,28 @@ pub const CONFIG_TEMPLATE: &str = r#"# grok-search-rs global configuration
 # All keys below are commented out; uncomment and fill what you need.
 # Unknown keys are rejected — typos surface as errors, not silent drops.
 
-# ── AI Search Provider (choose one explicitly) ─────────────────
-# ai_provider = "deepseek"            # deepseek | grok | openai_compatible
-#                                     # default: deepseek. Never inferred from
-#                                     # which credentials are set: select the
-#                                     # provider here and set ITS key below.
-#                                     # An invalid value is a configuration
-#                                     # error, not a silent default.
-# tokenhub_api_key = "th-..."         # deepseek: TokenHub key (required)
-#                                     # https://tokenhub.tencentmaas.com
-# tokenhub_api_url = "https://tokenhub.tencentmaas.com/v1"
-# tokenhub_model   = "deepseek/deepseek-flash"
+# ── AI Search Provider ────────────────────────────────────────
+# The provider that serves model-mediated search. Explicit selection, never
+# inferred from credentials: setting or removing a key does not switch it.
+# An invalid value is a configuration error, not a silent default.
+# ai_provider       = "deepseek"      # deepseek | grok | openai_compatible
+#                                     # default: deepseek (DeepSeek OEM via TokenHub Messages)
+# tokenhub_api_url   = "https://tokenhub.tencentmaas.com"
+#                                     # Singapore region: https://tokenhub-intl.tencentmaas.com
+# tokenhub_model     = "deepseek/deepseek-flash"
 
-# ── Grok credentials (needed when ai_provider = "grok") ───────
-# grok_api_key   = "xai-..."          # xAI / Grok key   https://x.ai/api
-# grok_auth_mode = "api_key"          # api_key | oauth
-# grok_auth_file = "C:\\Users\\you\\.config\\grok-search-rs\\auth.json"
-
-# ── Source providers (unchanged by provider selection) ────────
-# tavily_api_key = "tvly-..."         # Tavily key       https://tavily.com
+# ── Required (only for the selected provider) ──────────────────
+# tokenhub_api_key  = "th-..."         # when ai_provider = "deepseek" (the default)
+# grok_api_key      = "xai-..."        # when ai_provider = "grok"    https://x.ai/api
+# grok_auth_mode    = "api_key"        # api_key | oauth (grok only)
+# grok_auth_file    = "C:\\Users\\you\\.config\\grok-search-rs\\auth.json"
+# openai_compatible_api_url / _api_key / _model  # when ai_provider = "openai_compatible"
+# tavily_api_key    = "tvly-..."        # Tavily key       https://tavily.com
 #                                     # comma-separated list rotates keys round-robin
 #                                     # e.g. "tvly-a,tvly-b" (failover on 401/429/432/433)
 
 # ── Common knobs ──────────────────────────────────────────────
-# grok_model         = "grok-4.3"
+# grok_model         = "grok-4.3"       # grok selection only; inert under deepseek
 # grok_session_id    = "my-conversation" # Optional x-opencode-session header
 # reasoning_effort   = "high"         # low|medium|high|xhigh (omit = provider default)
 # x_search_enabled   = false          # Grok X/Twitter search tool
@@ -847,6 +853,22 @@ pub fn normalize_v1_base(url: &str) -> String {
 
 fn normalize_plain_base(url: &str) -> String {
     url.trim().trim_end_matches('/').to_string()
+}
+
+/// Normalize a TokenHub base URL: accept the bare platform base, a `/v1`
+/// base, or a full `/v1/messages` endpoint, converging on the bare base (the
+/// DeepSeek provider appends `/v1/messages`).
+pub fn normalize_tokenhub_base(url: &str) -> String {
+    let mut value = url.trim().trim_end_matches('/').to_string();
+    // Longest suffix first: a full endpoint also ends with the shorter ones.
+    for suffix in ["/v1/messages", "/messages", "/v1"] {
+        if value.ends_with(suffix) {
+            let keep = value.len() - suffix.len();
+            value.truncate(keep);
+            value = value.trim_end_matches('/').to_string();
+        }
+    }
+    value
 }
 
 fn normalize_firecrawl_base(url: &str) -> String {
@@ -1190,9 +1212,29 @@ mod ai_provider_selection_tests {
     #[test]
     fn tokenhub_settings_read_from_env_with_documented_defaults() {
         let cfg = Config::from_env_map(Vec::<(String, String)>::new());
-        assert_eq!(cfg.tokenhub_api_url, "https://tokenhub.tencentmaas.com/v1");
+        assert_eq!(cfg.tokenhub_api_url, "https://tokenhub.tencentmaas.com");
         assert_eq!(cfg.tokenhub_model, "deepseek/deepseek-flash");
         assert_eq!(cfg.tokenhub_api_key, None);
+
+        // Bare base, /v1 base, and a full /v1/messages endpoint all converge
+        // on the bare base: the DeepSeek provider appends /v1/messages.
+        for (input, expected) in [
+            (
+                "https://tokenhub-intl.tencentmaas.com",
+                "https://tokenhub-intl.tencentmaas.com",
+            ),
+            (
+                "https://tokenhub-intl.tencentmaas.com/v1/",
+                "https://tokenhub-intl.tencentmaas.com",
+            ),
+            (
+                "https://tokenhub-intl.tencentmaas.com/v1/messages",
+                "https://tokenhub-intl.tencentmaas.com",
+            ),
+        ] {
+            let set = Config::from_env_map([("TOKENHUB_API_URL", input)]);
+            assert_eq!(set.tokenhub_api_url, expected, "TOKENHUB_API_URL={input}");
+        }
 
         let set = Config::from_env_map([
             ("TOKENHUB_API_KEY", "th-key"),
@@ -1205,7 +1247,7 @@ mod ai_provider_selection_tests {
         assert_eq!(set.tokenhub_api_key.as_deref(), Some("th-key"));
         assert_eq!(
             set.tokenhub_api_url,
-            "https://tokenhub-intl.tencentmaas.com/v1"
+            "https://tokenhub-intl.tencentmaas.com"
         );
         assert_eq!(set.tokenhub_model, "deepseek/deepseek-chat");
 

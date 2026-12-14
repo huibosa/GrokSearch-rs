@@ -4,6 +4,8 @@ use thiserror::Error;
 pub enum GrokSearchError {
     #[error("missing required config: {0}")]
     MissingConfig(&'static str),
+    #[error("invalid configuration: {0}")]
+    InvalidConfig(String),
     #[error("invalid params: {0}")]
     InvalidParams(String),
     #[error("not found: {0}")]
@@ -36,8 +38,8 @@ impl GrokSearchError {
             GrokSearchError::Provider(_) | GrokSearchError::ClientSearchToolRequired(_) => -32001,
             // -32005 (server-defined) OAuth setup / refresh failure
             GrokSearchError::OAuth(_) => -32005,
-            // -32003 (server-defined) missing config
-            GrokSearchError::MissingConfig(_) => -32003,
+            // -32003 (server-defined) configuration error (missing or invalid)
+            GrokSearchError::MissingConfig(_) | GrokSearchError::InvalidConfig(_) => -32003,
         }
     }
 }

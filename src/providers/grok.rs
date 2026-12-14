@@ -3,7 +3,7 @@ use crate::adapters::grok_responses_response::parse_grok_responses;
 use crate::credentials::{CredentialProvider, StaticApiKeyCredential};
 use crate::error::Result;
 use crate::model::search::{SearchRequest, SearchResponse};
-use crate::providers::http::{build_client, parse_session_id, post_ai_json};
+use crate::providers::http::{build_client, parse_session_id, post_ai_json, AiAuthScheme};
 use reqwest::Client;
 use std::sync::Arc;
 use std::time::Duration;
@@ -106,6 +106,8 @@ impl GrokResponsesProvider {
             "Grok Responses",
             deadline,
             self.session_id.as_ref(),
+            AiAuthScheme::Bearer,
+            &[],
         )
         .await?;
         parse_grok_responses(&raw)
