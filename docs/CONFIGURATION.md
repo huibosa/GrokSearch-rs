@@ -21,18 +21,21 @@ Both carry the **same configuration values** — only the delivery differs. Ever
 
 | Setting | stdio env key | remote HTTP header |
 |---|---|---|
+| AI Search Provider | `GROK_SEARCH_AI_PROVIDER` | `X-Grok-AI-Provider` |
+| TokenHub API key (DeepSeek) | `TOKENHUB_API_KEY` | `X-TokenHub-Api-Key` |
 | Grok API key | `GROK_SEARCH_API_KEY` | `X-Grok-Api-Key` |
 | Grok gateway URL | `GROK_SEARCH_URL` | `X-Grok-Base-Url` |
 | Grok model | `GROK_SEARCH_MODEL` | `X-Grok-Model` |
 | Upstream conversation ID | `GROK_SEARCH_SESSION_ID` | `X-Grok-Session-Id` |
 | Grok reasoning effort | `GROK_SEARCH_REASONING_EFFORT` | `X-Grok-Reasoning-Effort` |
+| OpenAI-compatible API key | `OPENAI_COMPATIBLE_API_KEY` | `X-Openai-Compatible-Api-Key` |
 | Tavily API key | `TAVILY_API_KEY` | `X-Tavily-Api-Key` |
 | Firecrawl API key | `FIRECRAWL_API_KEY` | `X-Firecrawl-Api-Key` |
 | TinyFish API key | `TINYFISH_API_KEY` | `X-Tinyfish-Api-Key` |
 | Exa API key | `EXA_API_KEY` | `X-Exa-Api-Key` |
 | GitHub token | `GITHUB_TOKEN` | `X-GitHub-Token` |
 
-Only the headers above are accepted — the caller's per-request secrets and conversation ID plus the gateway/model/reasoning that pair with the caller's key. Most other settings here (timeouts, budgets, enrichment knobs, Tavily/Firecrawl base URLs, feature toggles) are **operator-fixed**: set once in the server's own environment, never per request. `GROK_SEARCH_URL` / `GROK_SEARCH_MODEL` / `GROK_SEARCH_REASONING_EFFORT` have operator defaults too; the `X-Grok-Base-Url` / `X-Grok-Model` / `X-Grok-Reasoning-Effort` headers override them per request. **Two groups are stdio-only — stripped over HTTP, not operator-fixed:** OAuth (`GROK_SEARCH_AUTH_MODE` / `GROK_SEARCH_AUTH_FILE`) and the OpenAI-compatible chat-completions transport (`OPENAI_COMPATIBLE_API_URL` / `_API_KEY` / `_MODEL`). The remote server serves Grok **Responses** only; to run a chat-completions relay, use the stdio transport.
+Only the headers above are accepted — the caller's per-request provider selection, secrets, and conversation ID plus the gateway/model/reasoning that pair with the caller's key. Most other settings here (timeouts, budgets, enrichment knobs, Tavily/Firecrawl base URLs, feature toggles, and the TokenHub and OpenAI-compatible endpoints/models) are **operator-fixed**: set once in the server's own environment, never per request. `GROK_SEARCH_URL` / `GROK_SEARCH_MODEL` / `GROK_SEARCH_REASONING_EFFORT` have operator defaults too; the `X-Grok-Base-Url` / `X-Grok-Model` / `X-Grok-Reasoning-Effort` headers override them per request. **There is deliberately no TokenHub URL or model header** — a credentialed TokenHub request must not be redirectable to a caller-chosen host or model; `TOKENHUB_API_URL` / `TOKENHUB_MODEL` (and `OPENAI_COMPATIBLE_API_URL` / `_MODEL`) come from the operator environment only. **Stripped over HTTP — stdio-only:** OAuth (`GROK_SEARCH_AUTH_MODE` / `GROK_SEARCH_AUTH_FILE`). The cached-source namespace (`get_sources` continuation) is partitioned per tenant by the selected provider and its effective credential/endpoint, so tenants never read each other's sessions.
 
 For gateways that require a conversation ID (such as OpenCode Go), set
 `GROK_SEARCH_SESSION_ID` / `grok_session_id` locally, or send
