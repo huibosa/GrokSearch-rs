@@ -174,22 +174,62 @@ async fn wire_uses_tokenhub_headers_and_quality_first_body() {
     );
 }
 
-// The per-request model (WebSearchInput.model) wins over the configured one,
-// exactly as on the other AI providers.
+// The operator-controlled TokenHub model is authoritative: a per-request
+// model (WebSearchInput.model via SearchRequest.model) must never override it.
+// MCP-tool model selection is Grok / OpenAI-compatible behavior, outlawed for
+// DeepSeek by spec #2.
 #[tokio::test]
-async fn wire_honors_per_request_model_override() {
+async fn wire_ignores_per_request_model_overrides() {
     let (url, server) = gateway(vec![(200, happy_response())]);
     let provider = DeepSeekProvider::new(
         url,
         "th-key",
-        "deepseek/deepseek-flash",
+        "deepseek/deepseek-pro",
         Duration::from_secs(5),
     );
     let mut request = sample_request();
-    request.model = "deepseek/deepseek-pro".into();
+    request.model = "grok-4-1-fast-reasoning".into();
     provider.search(&request).await.expect("search");
     let captured = server.join().unwrap().pop().expect("one request");
-    assert_eq!(captured.body["model"], "deepseek/deepseek-pro");
+    assert_eq!(
+        captured.body["model"], "deepseek/deepseek-pro",
+        "caller-supplied model must not reach the TokenHub payload"
+    );
+}
+
+// Same rule proven end to end: an MCP web_search call carrying a model
+// argument still sends the operator's tokenhub_model to TokenHub.
+#[tokio::test]
+async fn web_search_model_tool_argument_cannot_override_tokenhub_model() {
+    let (url, server) = gateway(vec![(200, happy_response())]);
+    let config = grok_search_rs::config::Config::from_env_map([
+        ("GROK_SEARCH_AI_PROVIDER", "deepseek"),
+        ("TOKENHUB_API_KEY", "th-key"),
+        ("TOKENHUB_API_URL", url.as_str()),
+        ("TOKENHUB_MODEL", "deepseek/deepseek-pro"),
+        ("TAVILY_ENABLED", "false"),
+        ("FIRECRAWL_ENABLED", "false"),
+        ("TINYFISH_ENABLED", "false"),
+        ("EXA_ENABLED", "false"),
+    ]);
+    let service = grok_search_rs::service::SearchService::new(config).expect("service builds");
+
+    let output = service
+        .web_search(grok_search_rs::model::tool::WebSearchInput {
+            query: "tokio deadline patterns".to_string(),
+            model: Some("caller-picked-model".to_string()),
+            ..Default::default()
+        })
+        .await
+        .expect("search output");
+    assert_eq!(output.search_provider, "deepseek_oem");
+    assert!(!output.fallback_used);
+
+    let captured = server.join().unwrap().pop().expect("one request");
+    assert_eq!(
+        captured.body["model"], "deepseek/deepseek-pro",
+        "operator tokenhub_model must win over the MCP model argument"
+    );
 }
 
 // An unverifiable Messages payload (no search action) must fail the provider

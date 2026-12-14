@@ -69,14 +69,11 @@ impl DeepSeekProvider {
         request: &SearchRequest,
         deadline: tokio::time::Instant,
     ) -> Result<SearchResponse> {
-        // Per-request model overrides win; the configured TokenHub model is
-        // the fallback (mirrors the other AI providers).
-        let model = if request.model.trim().is_empty() {
-            self.model.as_str()
-        } else {
-            request.model.as_str()
-        };
-        let payload = to_deepseek_messages_payload(request, model);
+        // The operator-controlled TokenHub model is authoritative (spec #2):
+        // MCP-tool model arguments never select the DeepSeek model — a caller
+        // cannot redirect credentialed TokenHub requests to an arbitrary model.
+        // Per-request model overrides remain Grok / OpenAI-compatible behavior.
+        let payload = to_deepseek_messages_payload(request, self.model.as_str());
         let raw = post_ai_json(
             &self.client,
             &self.endpoint(),
