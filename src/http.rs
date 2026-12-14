@@ -954,6 +954,32 @@ mod tests {
     }
 
     #[test]
+    fn source_provider_chain_stays_operator_fixed() {
+        // The Source Provider chain is operator-fixed: a caller sending any
+        // source-provider-looking header cannot reorder, extend, or enable the
+        // chain. Only the documented credential headers map; the operator's
+        // chain order survives verbatim.
+        let mut env = base();
+        env.insert(
+            "GROK_SEARCH_SOURCE_PROVIDERS".to_string(),
+            "tinyfish,exa".to_string(),
+        );
+        let cfg = request_config(
+            &env,
+            &headers(&[
+                ("X-Source-Providers", "tavily"),
+                ("X-Tinyfish-Enabled", "false"),
+                ("X-Tavily-Enabled", "false"),
+            ]),
+            None,
+        );
+        assert_eq!(cfg.source_providers, vec!["tinyfish", "exa"]);
+        assert!(cfg.tinyfish_enabled && cfg.tavily_enabled);
+        // No header exists for the chain key.
+        assert_eq!(header_for_env("GROK_SEARCH_SOURCE_PROVIDERS"), None);
+    }
+
+    #[test]
     fn request_config_overlays_header_keys() {
         let cfg = request_config(
             &base(),
