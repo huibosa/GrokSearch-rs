@@ -257,6 +257,35 @@ async fn all_key_failures_preserve_last_status_but_redact_every_configured_key()
     assert_eq!(log.lock().unwrap().len(), 2);
 }
 
+// The 401/403 → Auth classification is scoped to the TokenHub `x-api-key`
+// path. Bearer-path transports (Grok Responses, OpenAI-compatible) keep their
+// existing Provider classification for authentication failures — their
+// service-level fallback reasons (`grok_provider_error`,
+// `openai_compatible_provider_error`) must not change.
+#[tokio::test]
+async fn bearer_transports_keep_http_401_403_as_provider_failures() {
+    for status in [401, 403] {
+        for chat in [false, true] {
+            let (base, _log) = spawn_mock_server(vec![(status, "{}")]);
+            let error = if chat {
+                OpenAICompatProvider::new(base, "only-key", "grok-test", true, Duration::from_secs(2))
+                    .search(&request())
+                    .await
+                    .unwrap_err()
+            } else {
+                GrokResponsesProvider::new(base, "only-key", true, false, Duration::from_secs(2))
+                    .search(&request())
+                    .await
+                    .unwrap_err()
+            };
+            assert!(
+                matches!(error, grok_search_rs::error::GrokSearchError::Provider(_)),
+                "HTTP {status} must stay a provider failure on the bearer path, got: {error}"
+            );
+        }
+    }
+}
+
 struct OAuthLikeCredential;
 #[async_trait::async_trait]
 impl grok_search_rs::credentials::CredentialProvider for OAuthLikeCredential {

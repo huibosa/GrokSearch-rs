@@ -324,6 +324,82 @@ async fn wire_fails_embedded_errors_without_leaking_non_current_keyring_entries(
     server.join().unwrap();
 }
 
+// TokenHub reports an invalid or unauthorized key with a plain HTTP 401/403.
+// On the selected provider's path those are authentication/authorization
+// failures, not generic provider failures — the existing service mapping then
+// reports deepseek_auth_error.
+#[tokio::test]
+async fn wire_classifies_http_401_403_as_authentication_failures() {
+    for status in [401, 403] {
+        let (url, server) = gateway(vec![(status, json!({"error": "invalid api key"}))]);
+        let provider = DeepSeekProvider::new(
+            url,
+            "th-key",
+            "deepseek/deepseek-flash",
+            Duration::from_secs(5),
+        );
+        let error = provider
+            .search(&sample_request())
+            .await
+            .expect_err("HTTP 401/403 must fail the call");
+        assert!(
+            matches!(error, grok_search_rs::error::GrokSearchError::Auth(_)),
+            "HTTP {status} must be an authentication failure, got: {error}"
+        );
+        assert!(
+            error.to_string().contains(&format!("HTTP {status}")),
+            "{error}"
+        );
+        server.join().unwrap();
+    }
+}
+
+// Non-auth provider failures keep their classification: a 429 rate limit and a
+// 500 server error stay provider failures (the service's transient retry
+// ladder depends on the status, not the variant, and must be untouched).
+#[tokio::test]
+async fn wire_keeps_non_auth_statuses_as_provider_failures() {
+    for status in [429, 500] {
+        let (url, server) = gateway(vec![(status, json!({"error": "try later"}))]);
+        let provider = DeepSeekProvider::new(
+            url,
+            "th-key",
+            "deepseek/deepseek-flash",
+            Duration::from_secs(5),
+        );
+        let error = provider
+            .search(&sample_request())
+            .await
+            .expect_err("non-auth statuses must still fail the call");
+        assert!(
+            matches!(error, grok_search_rs::error::GrokSearchError::Provider(_)),
+            "HTTP {status} must stay a provider failure, got: {error}"
+        );
+        server.join().unwrap();
+    }
+}
+
+// Rotation semantics survive the classification: a 401 on the first key still
+// rotates to the next configured key, and a working second key makes the call
+// succeed.
+#[tokio::test]
+async fn wire_still_rotates_keys_on_http_401() {
+    let (url, server) = gateway(vec![(401, json!({"error": "bad key"})), (200, happy_response())]);
+    let provider = DeepSeekProvider::new(
+        url,
+        "th-first,th-second",
+        "deepseek/deepseek-flash",
+        Duration::from_secs(5),
+    );
+    let response = provider
+        .search(&sample_request())
+        .await
+        .expect("rotation to the second key must succeed");
+    assert!(!response.content.is_empty());
+    let captured = server.join().unwrap();
+    assert_eq!(captured.len(), 2, "both configured keys must be tried");
+}
+
 // Grok-specific settings (model, endpoint, session, web-search and X-search
 // toggles, OAuth mode) have no effect under DeepSeek selection: the request
 // goes to the TokenHub endpoint with the TokenHub model and the documented
@@ -675,6 +751,33 @@ async fn web_search_routes_knowledge_only_answers_to_source_fallback() {
         .iter()
         .all(|source| source.provider == "tavily_fallback"));
     assert_eq!(output.sources_count, 3);
+    server.join().unwrap();
+}
+
+// Through the existing service mapping: a TokenHub HTTP 401 fails the selected
+// provider and the degraded result names deepseek_auth_error, not the generic
+// deepseek_provider_error.
+#[tokio::test]
+async fn web_search_maps_http_401_to_deepseek_auth_error() {
+    let (url, server) = gateway(vec![(401, json!({"error": "invalid api key"}))]);
+    let service = deepseek_service_over_gateway(&url, &[("GROK_SEARCH_FALLBACK_SOURCES", "3")]);
+
+    let output = service
+        .web_search(WebSearchInput {
+            query: "tokio deadline patterns".to_string(),
+            ..Default::default()
+        })
+        .await
+        .expect("fallback output");
+
+    assert!(output.fallback_used, "{}", output.content);
+    assert_eq!(
+        output.fallback_reason.as_deref(),
+        Some("deepseek_auth_error"),
+        "{}",
+        output.content
+    );
+    assert_eq!(output.search_provider, "source_fallback");
     server.join().unwrap();
 }
 
