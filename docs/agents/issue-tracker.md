@@ -2,7 +2,7 @@
 
 Issues and specs for this repo live as GitHub issues in `huibosa/GrokSearch-rs`. Use the `gh` CLI for all operations.
 
-The local `origin` remote points to the upstream `Episkey-G/GrokSearch-rs` repository. Always pass `--repo huibosa/GrokSearch-rs` to issue and PR commands so operations target the fork, not upstream. Use explicit `repos/huibosa/GrokSearch-rs/...` paths for API calls.
+The local `origin` remote points to `huibosa/GrokSearch-rs`. Always pass `--repo huibosa/GrokSearch-rs` to issue and PR commands so operations target the fork explicitly. Use `repos/huibosa/GrokSearch-rs/...` paths for API calls.
 
 ## Conventions
 
