@@ -288,6 +288,7 @@ pub(crate) fn redact_ai_error(
         GrokSearchError::Provider(text) => GrokSearchError::Provider(redact(text)),
         GrokSearchError::Timeout(text) => GrokSearchError::Timeout(redact(text)),
         GrokSearchError::Parse(text) => GrokSearchError::Parse(redact(text)),
+        GrokSearchError::Auth(text) => GrokSearchError::Auth(redact(text)),
         other => other,
     }
 }

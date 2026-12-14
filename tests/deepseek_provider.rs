@@ -415,6 +415,43 @@ async fn doctor_probes_and_describes_only_the_selected_deepseek_provider() {
     );
 }
 
+// An embedded authentication error is classified as an Auth failure, and
+// redaction must reach that variant too: an upstream that echoes the TokenHub
+// key back in its error message cannot leak it into doctor.detail. Before the
+// fix only Provider/Timeout/Parse were redacted, so this exact path leaked.
+#[tokio::test]
+async fn doctor_redacts_embedded_authentication_errors_that_echo_the_key() {
+    let body = json!({
+        "type": "error",
+        "error": {
+            "type": "authentication_error",
+            "message": "invalid x-api-key: th-doctor-secret is not a valid key"
+        }
+    });
+    let (url, server) = gateway(vec![(200, body)]);
+    let config = grok_search_rs::config::Config::from_env_map([
+        ("GROK_SEARCH_AI_PROVIDER", "deepseek"),
+        ("TOKENHUB_API_KEY", "th-doctor-secret"),
+        ("TOKENHUB_API_URL", url.as_str()),
+        ("TAVILY_ENABLED", "false"),
+        ("FIRECRAWL_ENABLED", "false"),
+        ("TINYFISH_ENABLED", "false"),
+        ("EXA_ENABLED", "false"),
+    ]);
+
+    let service = grok_search_rs::service::SearchService::new(config).expect("service builds");
+    let report = service.doctor().await;
+
+    assert_eq!(report["ai"]["reachable"], false, "{report}");
+    let detail = report["ai"]["detail"].as_str().expect("probe detail");
+    assert!(detail.contains("<REDACTED>"), "{report}");
+    assert!(
+        !report.to_string().contains("th-doctor-secret"),
+        "doctor leaked the configured key: {report}"
+    );
+    server.join().unwrap();
+}
+
 // ── End-to-end pipeline over sanitized fixtures ───────────────────────────
 //
 // Fixtures are sanitized excerpts of the tool-contract experiment shapes:
