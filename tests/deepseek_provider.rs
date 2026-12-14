@@ -216,3 +216,61 @@ async fn wire_rejects_knowledge_only_responses_without_leaking_the_key() {
     assert!(!error.to_string().contains("th-secret-key"), "{error}");
     server.join().unwrap();
 }
+
+// Grok-specific settings (model, endpoint, session, web-search and X-search
+// toggles, OAuth mode) have no effect under DeepSeek selection: the request
+// goes to the TokenHub endpoint with the TokenHub model and the documented
+// tool, and nothing ever contacts the configured Grok gateway.
+#[tokio::test]
+async fn grok_settings_are_inert_under_deepseek_selection() {
+    let (url, server) = gateway(vec![(200, happy_response())]);
+    let config = grok_search_rs::config::Config::from_env_map([
+        ("GROK_SEARCH_AI_PROVIDER", "deepseek"),
+        ("TOKENHUB_API_KEY", "th-key"),
+        ("TOKENHUB_API_URL", url.as_str()),
+        ("TOKENHUB_MODEL", "deepseek/deepseek-pro"),
+        // Every Grok knob is set — including an OAuth mode and a gateway no
+        // listener serves — so any leak into the DeepSeek path shows up.
+        ("GROK_SEARCH_AUTH_MODE", "oauth"),
+        ("GROK_SEARCH_API_KEY", "xai-unused"),
+        ("GROK_SEARCH_URL", "http://127.0.0.1:1"),
+        ("GROK_SEARCH_MODEL", "grok-4-1-fast-reasoning"),
+        ("GROK_SEARCH_SESSION_ID", "grok-conversation"),
+        ("GROK_SEARCH_WEB_SEARCH", "false"),
+        ("GROK_SEARCH_X_SEARCH", "true"),
+        ("TAVILY_ENABLED", "false"),
+        ("FIRECRAWL_ENABLED", "false"),
+        ("TINYFISH_ENABLED", "false"),
+        ("EXA_ENABLED", "false"),
+    ]);
+    assert_eq!(
+        config.ai_provider,
+        grok_search_rs::config::AiProviderKind::Deepseek
+    );
+
+    let service = grok_search_rs::service::SearchService::new(config).expect("service builds");
+    let report = service.doctor().await;
+    assert_eq!(report["provider"], "deepseek_oem");
+    assert_eq!(report["grok"]["model"], "deepseek/deepseek-pro");
+    assert_eq!(report["grok"]["api_url"], url.as_str());
+    assert_eq!(report["grok"]["reachable"], true, "{report}");
+
+    let captured = server.join().unwrap().pop().expect("one request");
+    assert_eq!(captured.path, "/v1/messages");
+    assert_eq!(
+        captured.headers.get("x-api-key").map(String::as_str),
+        Some("th-key")
+    );
+    assert!(
+        !captured.headers.contains_key("x-opencode-session"),
+        "Grok session header must not reach TokenHub: {:?}",
+        captured.headers
+    );
+    // web_search_enabled=false must not remove TokenHub's documented tool, and
+    // the Grok model never replaces the TokenHub one.
+    assert_eq!(
+        captured.body["tools"],
+        json!([{ "type": "web_search_20250305", "name": "web_search" }])
+    );
+    assert_eq!(captured.body["model"], "deepseek/deepseek-pro");
+}
