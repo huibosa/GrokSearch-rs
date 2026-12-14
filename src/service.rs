@@ -1445,7 +1445,7 @@ impl SearchService {
     /// Runtime diagnostics with live connectivity probes against each configured backend.
     /// Returns provider availability flags, masked config, and per-provider reachability.
     pub async fn doctor(&self) -> serde_json::Value {
-        let grok_probe = self.probe_grok().await;
+        let ai_probe = self.probe_ai().await;
         let tavily_probe = self.probe_chain_source("tavily").await;
         let exa_probe = self.probe_chain_source("exa").await;
         let tinyfish_probe = self.probe_chain_source("tinyfish").await;
@@ -1459,59 +1459,85 @@ impl SearchService {
             })
             .collect();
 
-        // Surface the AI Search Provider the service actually dispatches to so
-        // doctor() stays truthful under every selection. The legacy "grok" node
-        // name is preserved for backward compatibility, but its fields are
-        // sourced from `default_model` and the selection-appropriate API URL —
-        // a DeepSeek deployment never reports a Grok identity.
-        let (provider_label, ai_api_url, ai_x_search_enabled) = match self.config.ai_provider {
-            AiProviderKind::Deepseek => (
-                self.config.ai_provider.result_label(),
-                self.config.tokenhub_api_url.as_str(),
-                // X-search is a Grok-only tool; it cannot apply here.
-                false,
-            ),
-            AiProviderKind::Grok => (
-                self.config.ai_provider.result_label(),
-                self.config.grok_api_url.as_str(),
-                self.config.x_search_enabled,
-            ),
-            AiProviderKind::OpenAiCompatible => (
-                self.config.ai_provider.result_label(),
-                self.config
-                    .openai_compatible_api_url
-                    .as_deref()
-                    .unwrap_or(""),
-                // x_search is silently ignored on the chat-completions
-                // transport (the gateway has no equivalent); report it as
-                // disabled rather than leaking a misleading config flag.
-                false,
-            ),
+        // The AI diagnostics node is provider-neutral: it carries the selected
+        // AI Search Provider's actual endpoint, model, and reachability, plus
+        // only the knobs that mean something under that selection. A DeepSeek
+        // deployment is never described under a Grok identity — neither by the
+        // node name nor by Grok-only settings like auth mode or tool toggles.
+        let provider_label = self.config.ai_provider.result_label();
+        let ai_api_url = match self.config.ai_provider {
+            AiProviderKind::Deepseek => self.config.tokenhub_api_url.clone(),
+            AiProviderKind::Grok => self.config.grok_api_url.clone(),
+            AiProviderKind::OpenAiCompatible => self
+                .config
+                .openai_compatible_api_url
+                .clone()
+                .unwrap_or_default(),
         };
+        let mut ai = serde_json::Map::new();
+        ai.insert("api_url".into(), serde_json::json!(ai_api_url));
+        ai.insert("model".into(), serde_json::json!(self.default_model));
+        ai.insert("reachable".into(), serde_json::json!(ai_probe.ok));
+        ai.insert("detail".into(), serde_json::json!(ai_probe.detail));
+        ai.insert(
+            "reasoning_effort".into(),
+            serde_json::json!(self.config.reasoning_effort),
+        );
+        match self.config.ai_provider {
+            // DeepSeek has no Grok-compatible knobs: the TokenHub endpoint,
+            // model, and key are the whole configuration surface, and the
+            // quality-first request profile is fixed rather than configurable.
+            AiProviderKind::Deepseek => {}
+            AiProviderKind::Grok => {
+                ai.insert(
+                    "auth_mode".into(),
+                    serde_json::json!(match self.config.grok_auth_mode {
+                        AuthMode::ApiKey => "api_key",
+                        AuthMode::OAuth => "oauth",
+                    }),
+                );
+                ai.insert(
+                    "auth_file".into(),
+                    serde_json::json!(self
+                        .config
+                        .grok_auth_file
+                        .clone()
+                        .or_else(crate::config::auth_path)
+                        .map(|path| path.display().to_string())
+                        .unwrap_or_else(|| "unavailable".to_string())),
+                );
+                ai.insert(
+                    "web_search_enabled".into(),
+                    serde_json::json!(self.config.web_search_enabled),
+                );
+                ai.insert(
+                    "x_search_enabled".into(),
+                    serde_json::json!(self.config.x_search_enabled),
+                );
+                ai.insert(
+                    "session_id_configured".into(),
+                    serde_json::json!(self.config.grok_session_id.is_some()),
+                );
+            }
+            AiProviderKind::OpenAiCompatible => {
+                // The chat-completions gateway honors the web-search tool
+                // switch and the conversation header. X-search has no
+                // equivalent there and is ignored, so it is not described.
+                ai.insert(
+                    "web_search_enabled".into(),
+                    serde_json::json!(self.config.web_search_enabled),
+                );
+                ai.insert(
+                    "session_id_configured".into(),
+                    serde_json::json!(self.config.grok_session_id.is_some()),
+                );
+            }
+        }
 
         serde_json::json!({
             "provider": provider_label,
             "transport": provider_label,
-            "grok": {
-                "api_url": ai_api_url,
-                "model": self.default_model,
-                "auth_mode": match self.config.grok_auth_mode {
-                    AuthMode::ApiKey => "api_key",
-                    AuthMode::OAuth => "oauth",
-                },
-                "auth_file": self.config
-                    .grok_auth_file
-                    .clone()
-                    .or_else(crate::config::auth_path)
-                    .map(|path| path.display().to_string())
-                    .unwrap_or_else(|| "unavailable".to_string()),
-                "web_search_enabled": self.config.web_search_enabled,
-                "x_search_enabled": ai_x_search_enabled,
-                "session_id_configured": self.config.grok_session_id.is_some(),
-                "reasoning_effort": self.config.reasoning_effort,
-                "reachable": grok_probe.ok,
-                "detail": grok_probe.detail,
-            },
+            "ai": serde_json::Value::Object(ai),
             "tavily": {
                 "api_url": self.config.tavily_api_url,
                 "enabled": self.config.tavily_enabled,
@@ -1580,9 +1606,14 @@ impl SearchService {
         }
     }
 
-    async fn probe_grok(&self) -> Probe {
+    async fn probe_ai(&self) -> Probe {
         // Mirror the real search shape so the probe doesn't fail the
-        // adapter's "web_search tool intent" pre-check.
+        // adapter's "web_search tool intent" pre-check. `self.ai` is the
+        // selected AI Search Provider, so the probe always exercises the
+        // provider the service actually dispatches to. Under DeepSeek the
+        // documented web-search tool rides on every request regardless of
+        // Grok tool switches, so the gate below only shapes Grok /
+        // OpenAI-compatible probes.
         let mut tools = Vec::new();
         if self.config.web_search_enabled {
             tools.push(SearchTool::web_search());
@@ -1602,7 +1633,12 @@ impl SearchService {
             .await
             .unwrap_or_else(|_| Err(GrokSearchError::Timeout("AI probe deadline reached".into())))
         {
-            Ok(_) => Probe::ok("grok responded"),
+            // Name the provider that answered: a DeepSeek probe never
+            // reports under a Grok identity.
+            Ok(_) => Probe::ok(format!(
+                "{} responded",
+                self.config.ai_provider.result_label()
+            )),
             Err(err) => Probe::failed(err.to_string()),
         }
     }
@@ -3482,9 +3518,14 @@ mod ai_provider_dispatch_tests {
         let report = svc.doctor().await;
         assert_eq!(report["provider"], "openai_compatible");
         assert_eq!(report["transport"], "openai_compatible");
-        assert_eq!(report["grok"]["api_url"], "https://compat.example/v1");
-        assert_eq!(report["grok"]["model"], "gpt-4o-mini");
-        assert_eq!(report["grok"]["x_search_enabled"], false);
+        assert_eq!(report["ai"]["api_url"], "https://compat.example/v1");
+        assert_eq!(report["ai"]["model"], "gpt-4o-mini");
+        // The compat gateway honors the web-search tool switch and the
+        // conversation header; X-search has no equivalent there.
+        assert_eq!(report["ai"]["web_search_enabled"], true);
+        assert_eq!(report["ai"]["session_id_configured"], false);
+        assert!(report["ai"].get("x_search_enabled").is_none(), "{report}");
+        assert!(report["ai"].get("auth_mode").is_none(), "{report}");
     }
 
     #[tokio::test]
@@ -3508,7 +3549,11 @@ mod ai_provider_dispatch_tests {
 
         let report = svc.doctor().await;
         assert_eq!(report["provider"], "grok_responses");
-        assert_eq!(report["grok"]["model"], "grok-4-1-fast-reasoning");
+        assert_eq!(report["ai"]["model"], "grok-4-1-fast-reasoning");
+        // Grok-only knobs are described under the Grok selection that uses them.
+        assert_eq!(report["ai"]["auth_mode"], "api_key");
+        assert_eq!(report["ai"]["web_search_enabled"], true);
+        assert_eq!(report["ai"]["x_search_enabled"], false);
     }
 
     #[tokio::test]
@@ -3536,12 +3581,22 @@ mod ai_provider_dispatch_tests {
         let report = svc.doctor().await;
         assert_eq!(report["provider"], "deepseek_oem");
         assert_eq!(report["transport"], "deepseek_oem");
-        assert_eq!(
-            report["grok"]["api_url"],
-            "https://tokenhub.tencentmaas.com"
-        );
-        assert_eq!(report["grok"]["model"], "deepseek/deepseek-flash");
-        assert_eq!(report["grok"]["x_search_enabled"], false);
+        assert_eq!(report["ai"]["api_url"], "https://tokenhub.tencentmaas.com");
+        assert_eq!(report["ai"]["model"], "deepseek/deepseek-flash");
+        // Grok-only knobs stay undescribed under DeepSeek even while Grok
+        // credentials and settings sit configured.
+        for grok_only in [
+            "auth_mode",
+            "auth_file",
+            "web_search_enabled",
+            "x_search_enabled",
+            "session_id_configured",
+        ] {
+            assert!(
+                report["ai"].get(grok_only).is_none(),
+                "`{grok_only}` must not be described under deepseek: {report}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -3674,7 +3729,7 @@ mod ai_provider_dispatch_tests {
 
         let report = service_for_config(config).doctor().await;
 
-        assert_eq!(report["grok"]["api_url"], expected_grok);
+        assert_eq!(report["ai"]["api_url"], expected_grok);
         assert_eq!(report["exa"]["api_url"], expected_exa);
         assert_eq!(report["tavily"]["api_url"], expected_tavily);
     }

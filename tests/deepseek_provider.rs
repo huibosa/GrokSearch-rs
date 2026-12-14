@@ -323,9 +323,9 @@ async fn grok_settings_are_inert_under_deepseek_selection() {
     let service = grok_search_rs::service::SearchService::new(config).expect("service builds");
     let report = service.doctor().await;
     assert_eq!(report["provider"], "deepseek_oem");
-    assert_eq!(report["grok"]["model"], "deepseek/deepseek-pro");
-    assert_eq!(report["grok"]["api_url"], url.as_str());
-    assert_eq!(report["grok"]["reachable"], true, "{report}");
+    assert_eq!(report["ai"]["model"], "deepseek/deepseek-pro");
+    assert_eq!(report["ai"]["api_url"], url.as_str());
+    assert_eq!(report["ai"]["reachable"], true, "{report}");
 
     let captured = server.join().unwrap().pop().expect("one request");
     assert_eq!(captured.path, "/v1/messages");
@@ -345,6 +345,74 @@ async fn grok_settings_are_inert_under_deepseek_selection() {
         json!([{ "type": "web_search_20250305", "name": "web_search" }])
     );
     assert_eq!(captured.body["model"], "deepseek/deepseek-pro");
+}
+
+// Ticket #7: doctor describes ONLY the selected AI Search Provider. The AI
+// diagnostics node is provider-neutral (`ai`), carries only knobs that mean
+// something under the selection, and the probe detail names the provider that
+// actually answered — a DeepSeek deployment never reads as a Grok one.
+#[tokio::test]
+async fn doctor_probes_and_describes_only_the_selected_deepseek_provider() {
+    let (url, server) = gateway(vec![(200, happy_response())]);
+    let config = grok_search_rs::config::Config::from_env_map([
+        ("GROK_SEARCH_AI_PROVIDER", "deepseek"),
+        ("TOKENHUB_API_KEY", "th-key"),
+        ("TOKENHUB_API_URL", url.as_str()),
+        ("TOKENHUB_MODEL", "deepseek/deepseek-flash"),
+        // Every Grok knob is set — none of them may be described as if it
+        // applied to the DeepSeek selection.
+        ("GROK_SEARCH_AUTH_MODE", "oauth"),
+        ("GROK_SEARCH_API_KEY", "xai-unused"),
+        ("GROK_SEARCH_URL", "http://127.0.0.1:1"),
+        ("GROK_SEARCH_MODEL", "grok-4-1-fast-reasoning"),
+        ("GROK_SEARCH_SESSION_ID", "grok-conversation"),
+        ("GROK_SEARCH_WEB_SEARCH", "false"),
+        ("GROK_SEARCH_X_SEARCH", "true"),
+        ("TAVILY_ENABLED", "false"),
+        ("FIRECRAWL_ENABLED", "false"),
+        ("TINYFISH_ENABLED", "false"),
+        ("EXA_ENABLED", "false"),
+    ]);
+
+    let service = grok_search_rs::service::SearchService::new(config).expect("service builds");
+    let report = service.doctor().await;
+
+    assert_eq!(report["provider"], "deepseek_oem");
+    assert_eq!(report["transport"], "deepseek_oem");
+    // No Grok-identity node: the legacy key described DeepSeek deployments
+    // under a Grok name.
+    assert!(report.get("grok").is_none(), "{report}");
+
+    let ai = &report["ai"];
+    assert_eq!(ai["api_url"], url.as_str());
+    assert_eq!(ai["model"], "deepseek/deepseek-flash");
+    assert_eq!(ai["reachable"], true, "{report}");
+    // The detail names the provider that answered — never "grok responded".
+    let detail = ai["detail"].as_str().expect("probe detail");
+    assert!(detail.contains("deepseek_oem"), "{report}");
+    assert!(!detail.contains("grok"), "{report}");
+    // Grok-only knobs are not described under a DeepSeek selection.
+    for grok_only in [
+        "auth_mode",
+        "auth_file",
+        "web_search_enabled",
+        "x_search_enabled",
+        "session_id_configured",
+    ] {
+        assert!(
+            ai.get(grok_only).is_none(),
+            "`{grok_only}` is a Grok-only knob; it must not be described under deepseek: {report}"
+        );
+    }
+
+    // The probe went through the selected provider to TokenHub's Messages
+    // endpoint — never to the (dead) Grok gateway.
+    let captured = server.join().unwrap().pop().expect("one probe request");
+    assert_eq!(captured.path, "/v1/messages");
+    assert_eq!(
+        captured.headers.get("x-api-key").map(String::as_str),
+        Some("th-key")
+    );
 }
 
 // ── End-to-end pipeline over sanitized fixtures ───────────────────────────
