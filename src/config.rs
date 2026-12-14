@@ -953,10 +953,12 @@ fn optional_positive_usize(map: &HashMap<String, String>, key: &str) -> Option<u
 /// kind plus the raw value, which service construction turns into a direct
 /// configuration error — a typo must never silently select a provider.
 fn ai_provider_value(map: &HashMap<String, String>) -> (AiProviderKind, Option<String>) {
-    let raw = match map.get("GROK_SEARCH_AI_PROVIDER").map(|v| v.trim()) {
-        None => return (AiProviderKind::Deepseek, None),
-        Some(raw) if raw.is_empty() => return (AiProviderKind::Deepseek, None),
-        Some(raw) => raw,
+    let Some(raw) = map
+        .get("GROK_SEARCH_AI_PROVIDER")
+        .map(|value| value.trim())
+        .filter(|value| !value.is_empty())
+    else {
+        return (AiProviderKind::Deepseek, None);
     };
     match raw.to_ascii_lowercase().as_str() {
         "deepseek" => (AiProviderKind::Deepseek, None),

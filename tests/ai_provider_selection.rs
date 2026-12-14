@@ -107,8 +107,9 @@ const CHAT_OK: &str = r#"{"choices":[{"message":{"content":"wire answer about th
 async fn openai_compatible_selection_uses_the_chat_completions_transport() {
     let (base, log) = spawn_mock_gateway(CHAT_OK);
 
-    // Grok-specific settings and credentials are present but must not alter
-    // the selected transport: selection is explicit and credential-independent.
+    // Grok- and DeepSeek-specific settings and credentials are present but
+    // must not alter the selected transport: selection is explicit and
+    // credential-independent.
     let config = grok_search_rs::config::Config::from_env_map([
         ("GROK_SEARCH_AI_PROVIDER", "openai_compatible"),
         ("OPENAI_COMPATIBLE_API_URL", base.as_str()),
@@ -118,6 +119,9 @@ async fn openai_compatible_selection_uses_the_chat_completions_transport() {
         ("GROK_SEARCH_MODEL", "grok-must-not-travel"),
         ("GROK_SEARCH_URL", "https://grok-gateway.example"),
         ("GROK_SEARCH_X_SEARCH", "true"),
+        ("TOKENHUB_API_KEY", "th-also-set"),
+        ("TOKENHUB_API_URL", "https://tokenhub.example/v1"),
+        ("TOKENHUB_MODEL", "deepseek/must-not-travel"),
     ]);
 
     let service = SearchService::new(config).expect("service should build");
@@ -140,7 +144,8 @@ async fn openai_compatible_selection_uses_the_chat_completions_transport() {
     );
     assert_eq!(requests[0].authorization, "Bearer sk-wire");
 
-    // The payload carries the selected provider's model, never a Grok-only ID.
+    // The payload carries the selected provider's model, never a Grok- or
+    // DeepSeek-specific ID.
     assert!(
         requests[0].body.contains("\"model\":\"wire-model\""),
         "expected the compat model in the payload: {}",
@@ -149,6 +154,11 @@ async fn openai_compatible_selection_uses_the_chat_completions_transport() {
     assert!(
         !requests[0].body.contains("grok-must-not-travel"),
         "Grok model leaked into the compat payload: {}",
+        requests[0].body
+    );
+    assert!(
+        !requests[0].body.contains("deepseek/must-not-travel"),
+        "TokenHub model leaked into the compat payload: {}",
         requests[0].body
     );
 

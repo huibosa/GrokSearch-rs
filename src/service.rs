@@ -438,8 +438,6 @@ fn build_providers_with_grok(
     http: &reqwest::Client,
     grok_http: &reqwest::Client,
 ) -> Result<ProviderSet> {
-    use crate::config::AiProviderKind;
-
     // An invalid selector is a configuration error, not a silent default: the
     // operator's typo must fail closed instead of picking a provider they
     // never asked for. Checked here (the single provider-assembly point both
@@ -1429,12 +1427,12 @@ impl SearchService {
         // provider-appropriate API URL — never silently from `grok_model` /
         // `grok_api_url` on a non-Grok selection.
         let (provider_label, ai_api_url, ai_x_search_enabled) = match self.config.ai_provider {
-            crate::config::AiProviderKind::Grok => (
+            AiProviderKind::Grok => (
                 self.config.ai_provider.result_label(),
                 self.config.grok_api_url.as_str(),
                 self.config.x_search_enabled,
             ),
-            crate::config::AiProviderKind::OpenAiCompatible => (
+            AiProviderKind::OpenAiCompatible => (
                 self.config.ai_provider.result_label(),
                 self.config
                     .openai_compatible_api_url
@@ -1447,7 +1445,7 @@ impl SearchService {
             ),
             // Grok-specific toggles are inert under DeepSeek selection;
             // report the effective (disabled) behavior.
-            crate::config::AiProviderKind::Deepseek => (
+            AiProviderKind::Deepseek => (
                 self.config.ai_provider.result_label(),
                 self.config.tokenhub_api_url.as_str(),
                 false,
@@ -2653,7 +2651,6 @@ mod chain_tests {
 /// Resolved once at service construction so every outgoing `SearchRequest`
 /// carries the right default.
 fn resolve_default_model(config: &Config) -> String {
-    use crate::config::AiProviderKind;
     match config.ai_provider {
         AiProviderKind::Grok => config.grok_model.clone(),
         AiProviderKind::OpenAiCompatible => config
