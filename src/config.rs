@@ -4,10 +4,46 @@ use std::time::Duration;
 
 use serde::Deserialize;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Transport {
-    Responses,
-    ChatCompletions,
+/// The explicitly selected AI Search Provider. Operator-facing values are
+/// exactly `deepseek`, `grok`, and `openai_compatible` (`as_str`); `deepseek`
+/// is the default. Selection is never inferred from which credentials are
+/// configured — see `GROK_SEARCH_AI_PROVIDER`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AiProviderKind {
+    #[default]
+    Deepseek,
+    Grok,
+    OpenAiCompatible,
+}
+
+impl AiProviderKind {
+    /// The external selector value (`GROK_SEARCH_AI_PROVIDER` / TOML
+    /// `ai_provider`) and the fallback-reason prefix.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            AiProviderKind::Deepseek => "deepseek",
+            AiProviderKind::Grok => "grok",
+            AiProviderKind::OpenAiCompatible => "openai_compatible",
+        }
+    }
+
+    /// Provenance label for a successful result and its native sources.
+    pub fn result_label(&self) -> &'static str {
+        match self {
+            AiProviderKind::Deepseek => "deepseek_oem",
+            AiProviderKind::Grok => "grok_responses",
+            AiProviderKind::OpenAiCompatible => "openai_compatible",
+        }
+    }
+
+    /// Human-facing name used in degraded-path messages.
+    pub fn display_name(&self) -> &'static str {
+        match self {
+            AiProviderKind::Deepseek => "DeepSeek",
+            AiProviderKind::Grok => "Grok Responses",
+            AiProviderKind::OpenAiCompatible => "OpenAI-compatible",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -18,6 +54,14 @@ pub enum AuthMode {
 
 #[derive(Clone, PartialEq, Eq)]
 pub struct Config {
+    /// The explicitly selected AI Search Provider. Defaults to `deepseek` and
+    /// is never inferred from configured credentials.
+    pub ai_provider: AiProviderKind,
+    /// The raw `GROK_SEARCH_AI_PROVIDER` value when it was not one of the
+    /// three accepted selector values. `from_env_map` cannot fail directly, so
+    /// the invalid value is carried here and service construction fails
+    /// closed with a configuration error naming it.
+    pub ai_provider_invalid: Option<String>,
     pub grok_api_url: String,
     pub grok_api_key: Option<String>,
     pub grok_auth_mode: AuthMode,
@@ -51,7 +95,9 @@ pub struct Config {
     pub openai_compatible_api_url: Option<String>,
     pub openai_compatible_api_key: Option<String>,
     pub openai_compatible_model: Option<String>,
-    pub transport: Transport,
+    pub tokenhub_api_url: String,
+    pub tokenhub_api_key: Option<String>,
+    pub tokenhub_model: String,
     pub github_token: Option<String>,
     pub source_max_answers: usize,
     pub source_max_comments: usize,
@@ -119,6 +165,8 @@ impl std::fmt::Debug for Config {
             }
         }
         f.debug_struct("Config")
+            .field("ai_provider", &self.ai_provider)
+            .field("ai_provider_invalid", &self.ai_provider_invalid)
             .field("grok_api_url", &self.grok_api_url)
             .field("grok_api_key", &mask(&self.grok_api_key))
             .field("grok_auth_mode", &self.grok_auth_mode)
@@ -152,7 +200,9 @@ impl std::fmt::Debug for Config {
                 &mask(&self.openai_compatible_api_key),
             )
             .field("openai_compatible_model", &self.openai_compatible_model)
-            .field("transport", &self.transport)
+            .field("tokenhub_api_url", &self.tokenhub_api_url)
+            .field("tokenhub_api_key", &mask(&self.tokenhub_api_key))
+            .field("tokenhub_model", &self.tokenhub_model)
             .field("github_token", &mask(&self.github_token))
             .field("source_max_answers", &self.source_max_answers)
             .field("source_max_comments", &self.source_max_comments)
@@ -173,6 +223,7 @@ impl std::fmt::Debug for Config {
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 struct ConfigFile {
+    ai_provider: Option<String>,
     grok_api_url: Option<String>,
     grok_api_key: Option<String>,
     grok_auth_mode: Option<String>,
@@ -203,6 +254,9 @@ struct ConfigFile {
     openai_compatible_api_url: Option<String>,
     openai_compatible_api_key: Option<String>,
     openai_compatible_model: Option<String>,
+    tokenhub_api_url: Option<String>,
+    tokenhub_api_key: Option<String>,
+    tokenhub_model: Option<String>,
     github_token: Option<String>,
     source_max_answers: Option<usize>,
     source_max_comments: Option<usize>,
@@ -224,6 +278,7 @@ impl ConfigFile {
                 out.insert(key.to_string(), v);
             }
         };
+        insert("GROK_SEARCH_AI_PROVIDER", self.ai_provider);
         insert("GROK_SEARCH_URL", self.grok_api_url);
         insert("GROK_SEARCH_API_KEY", self.grok_api_key);
         insert("GROK_SEARCH_AUTH_MODE", self.grok_auth_mode);
@@ -284,6 +339,9 @@ impl ConfigFile {
         insert("OPENAI_COMPATIBLE_API_URL", self.openai_compatible_api_url);
         insert("OPENAI_COMPATIBLE_API_KEY", self.openai_compatible_api_key);
         insert("OPENAI_COMPATIBLE_MODEL", self.openai_compatible_model);
+        insert("TOKENHUB_API_URL", self.tokenhub_api_url);
+        insert("TOKENHUB_API_KEY", self.tokenhub_api_key);
+        insert("TOKENHUB_MODEL", self.tokenhub_model);
         insert("GITHUB_TOKEN", self.github_token);
         insert(
             "GROK_SEARCH_SOURCE_MAX_ANSWERS",
@@ -366,8 +424,11 @@ impl Config {
             .map(|(k, v)| (k.into(), v.into()))
             .collect();
         let grok_auth_mode = auth_mode_value(&map);
+        let (ai_provider, ai_provider_invalid) = ai_provider_value(&map);
 
         Self {
+            ai_provider,
+            ai_provider_invalid,
             grok_api_url: normalize_v1_base(&get(&map, "GROK_SEARCH_URL", "https://api.x.ai")),
             grok_api_key: map.get("GROK_SEARCH_API_KEY").cloned(),
             grok_auth_mode,
@@ -448,7 +509,16 @@ impl Config {
                 .get("OPENAI_COMPATIBLE_MODEL")
                 .cloned()
                 .filter(|v| !v.is_empty()),
-            transport: decide_transport(&map, grok_auth_mode),
+            tokenhub_api_url: normalize_plain_base(&get(
+                &map,
+                "TOKENHUB_API_URL",
+                "https://tokenhub.tencentmaas.com/v1",
+            )),
+            tokenhub_api_key: map
+                .get("TOKENHUB_API_KEY")
+                .cloned()
+                .filter(|value| !value.trim().is_empty()),
+            tokenhub_model: get(&map, "TOKENHUB_MODEL", "deepseek/deepseek-flash"),
             github_token: map.get("GITHUB_TOKEN").cloned().filter(|v| !v.is_empty()),
             source_max_answers: usize_value(&map, "GROK_SEARCH_SOURCE_MAX_ANSWERS", 5),
             source_max_comments: usize_value(&map, "GROK_SEARCH_SOURCE_MAX_COMMENTS", 30),
@@ -477,7 +547,8 @@ impl Config {
 
     pub fn redacted_diagnostics(&self) -> String {
         format!(
-            "grok_api_url={} grok_api_key={} grok_auth_mode={:?} grok_auth_file={} grok_model={} reasoning_effort={} web_search_enabled={} x_search_enabled={} tavily_api_key={} firecrawl_api_key={} tinyfish_api_key={} exa_api_key={} default_extra_sources={} fallback_sources={} timeout_seconds={} github_token={}",
+            "ai_provider={} grok_api_url={} grok_api_key={} grok_auth_mode={:?} grok_auth_file={} grok_model={} reasoning_effort={} web_search_enabled={} x_search_enabled={} tavily_api_key={} firecrawl_api_key={} tinyfish_api_key={} exa_api_key={} tokenhub_api_key={} default_extra_sources={} fallback_sources={} timeout_seconds={} github_token={}",
+            self.ai_provider.as_str(),
             self.grok_api_url,
             redact(self.grok_api_key.as_deref()),
             self.grok_auth_mode,
@@ -493,6 +564,7 @@ impl Config {
             redact(self.firecrawl_api_key.as_deref()),
             redact(self.tinyfish_api_key.as_deref()),
             redact(self.exa_api_key.as_deref()),
+            redact(self.tokenhub_api_key.as_deref()),
             self.default_extra_sources,
             self.fallback_sources,
             self.timeout.as_secs(),
@@ -861,30 +933,23 @@ fn optional_positive_usize(map: &HashMap<String, String>, key: &str) -> Option<u
         .filter(|value| *value > 0)
 }
 
-fn decide_transport(map: &HashMap<String, String>, auth_mode: AuthMode) -> Transport {
-    if auth_mode == AuthMode::OAuth {
-        return Transport::Responses;
+/// Parse the explicit AI Search Provider selector. Accepted values (trimmed,
+/// case-insensitive): `deepseek` | `grok` | `openai_compatible`. Blank or
+/// absent keeps the `deepseek` default. Any other value yields the default
+/// kind plus the raw value, which service construction turns into a direct
+/// configuration error — a typo must never silently select a provider.
+fn ai_provider_value(map: &HashMap<String, String>) -> (AiProviderKind, Option<String>) {
+    let raw = match map.get("GROK_SEARCH_AI_PROVIDER").map(|v| v.trim()) {
+        None => return (AiProviderKind::Deepseek, None),
+        Some(raw) if raw.is_empty() => return (AiProviderKind::Deepseek, None),
+        Some(raw) => raw,
+    };
+    match raw.to_ascii_lowercase().as_str() {
+        "deepseek" => (AiProviderKind::Deepseek, None),
+        "grok" => (AiProviderKind::Grok, None),
+        "openai_compatible" => (AiProviderKind::OpenAiCompatible, None),
+        _ => (AiProviderKind::Deepseek, Some(raw.to_string())),
     }
-    let grok_key_set = map
-        .get("GROK_SEARCH_API_KEY")
-        .map(|v| !v.is_empty())
-        .unwrap_or(false);
-    let compat_url_set = map
-        .get("OPENAI_COMPATIBLE_API_URL")
-        .map(|v| !v.is_empty())
-        .unwrap_or(false);
-    let compat_key_set = map
-        .get("OPENAI_COMPATIBLE_API_KEY")
-        .map(|v| !v.is_empty())
-        .unwrap_or(false);
-
-    if grok_key_set {
-        return Transport::Responses;
-    }
-    if compat_url_set && compat_key_set {
-        return Transport::ChatCompletions;
-    }
-    Transport::Responses
 }
 
 /// Two-state presence marker for a secret. Never emits any fragment of the
@@ -1016,8 +1081,122 @@ mod source_config_tests {
 }
 
 #[cfg(test)]
-mod transport_field_tests {
+mod ai_provider_selection_tests {
     use super::*;
+
+    #[test]
+    fn ai_provider_defaults_to_deepseek() {
+        let cfg = Config::from_env_map(Vec::<(String, String)>::new());
+        assert_eq!(cfg.ai_provider, AiProviderKind::Deepseek);
+        assert_eq!(cfg.ai_provider_invalid, None);
+    }
+
+    #[test]
+    fn ai_provider_reads_all_three_selector_values() {
+        for (raw, expected) in [
+            ("deepseek", AiProviderKind::Deepseek),
+            ("grok", AiProviderKind::Grok),
+            ("openai_compatible", AiProviderKind::OpenAiCompatible),
+        ] {
+            let cfg = Config::from_env_map([("GROK_SEARCH_AI_PROVIDER", raw)]);
+            assert_eq!(cfg.ai_provider, expected, "raw value {raw}");
+            assert_eq!(cfg.ai_provider_invalid, None);
+        }
+    }
+
+    #[test]
+    fn ai_provider_selector_is_trimmed_and_case_insensitive() {
+        let cfg = Config::from_env_map([("GROK_SEARCH_AI_PROVIDER", " OpenAI_Compatible ")]);
+        assert_eq!(cfg.ai_provider, AiProviderKind::OpenAiCompatible);
+    }
+
+    #[test]
+    fn blank_ai_provider_keeps_the_deepseek_default() {
+        let cfg = Config::from_env_map([("GROK_SEARCH_AI_PROVIDER", "   ")]);
+        assert_eq!(cfg.ai_provider, AiProviderKind::Deepseek);
+        assert_eq!(cfg.ai_provider_invalid, None);
+    }
+
+    #[test]
+    fn credentials_alone_never_select_the_ai_provider() {
+        // The old decide_transport inference is gone: Grok credentials used to
+        // force the Responses transport and OpenAI-compatible credentials the
+        // chat-completions one. Presence of any key now changes nothing.
+        let grok_only = Config::from_env_map([("GROK_SEARCH_API_KEY", "xai-fake")]);
+        assert_eq!(grok_only.ai_provider, AiProviderKind::Deepseek);
+
+        let compat_only = Config::from_env_map([
+            ("OPENAI_COMPATIBLE_API_URL", "https://example.com/v1"),
+            ("OPENAI_COMPATIBLE_API_KEY", "sk-fake"),
+        ]);
+        assert_eq!(compat_only.ai_provider, AiProviderKind::Deepseek);
+
+        let all_creds = Config::from_env_map([
+            ("GROK_SEARCH_API_KEY", "xai-fake"),
+            ("OPENAI_COMPATIBLE_API_URL", "https://example.com/v1"),
+            ("OPENAI_COMPATIBLE_API_KEY", "sk-fake"),
+            ("TOKENHUB_API_KEY", "th-fake"),
+        ]);
+        assert_eq!(all_creds.ai_provider, AiProviderKind::Deepseek);
+    }
+
+    #[test]
+    fn explicit_selection_wins_over_any_configured_credentials() {
+        let cfg = Config::from_env_map([
+            ("GROK_SEARCH_AI_PROVIDER", "grok"),
+            ("OPENAI_COMPATIBLE_API_URL", "https://example.com/v1"),
+            ("OPENAI_COMPATIBLE_API_KEY", "sk-fake"),
+            ("TOKENHUB_API_KEY", "th-fake"),
+        ]);
+        assert_eq!(cfg.ai_provider, AiProviderKind::Grok);
+        assert_eq!(cfg.ai_provider_invalid, None);
+    }
+
+    #[test]
+    fn oauth_auth_mode_no_longer_forces_a_provider() {
+        // AuthMode is a Grok credential concern; it must not override an
+        // explicit selection (the old inference gave OAuth the Responses
+        // transport even when OpenAI-compatible credentials were set).
+        let cfg = Config::from_env_map([
+            ("GROK_SEARCH_AUTH_MODE", "oauth"),
+            ("GROK_SEARCH_AI_PROVIDER", "openai_compatible"),
+        ]);
+        assert_eq!(cfg.grok_auth_mode, AuthMode::OAuth);
+        assert_eq!(cfg.ai_provider, AiProviderKind::OpenAiCompatible);
+    }
+
+    #[test]
+    fn invalid_ai_provider_value_is_recorded_not_silently_defaulted() {
+        let cfg = Config::from_env_map([("GROK_SEARCH_AI_PROVIDER", "deep-seek")]);
+        assert_eq!(cfg.ai_provider_invalid.as_deref(), Some("deep-seek"));
+    }
+
+    #[test]
+    fn tokenhub_settings_read_from_env_with_documented_defaults() {
+        let cfg = Config::from_env_map(Vec::<(String, String)>::new());
+        assert_eq!(cfg.tokenhub_api_url, "https://tokenhub.tencentmaas.com/v1");
+        assert_eq!(cfg.tokenhub_model, "deepseek/deepseek-flash");
+        assert_eq!(cfg.tokenhub_api_key, None);
+
+        let set = Config::from_env_map([
+            ("TOKENHUB_API_KEY", "th-key"),
+            (
+                "TOKENHUB_API_URL",
+                "https://tokenhub-intl.tencentmaas.com/v1/",
+            ),
+            ("TOKENHUB_MODEL", "deepseek/deepseek-chat"),
+        ]);
+        assert_eq!(set.tokenhub_api_key.as_deref(), Some("th-key"));
+        assert_eq!(
+            set.tokenhub_api_url,
+            "https://tokenhub-intl.tencentmaas.com/v1"
+        );
+        assert_eq!(set.tokenhub_model, "deepseek/deepseek-chat");
+
+        // Blank TokenHub key reads as absent, like every other key.
+        let blank = Config::from_env_map([("TOKENHUB_API_KEY", "   ")]);
+        assert_eq!(blank.tokenhub_api_key, None);
+    }
 
     #[test]
     fn loads_openai_compatible_fields_from_env() {
@@ -1035,30 +1214,5 @@ mod transport_field_tests {
             cfg.openai_compatible_model.as_deref(),
             Some("grok-4.3-fast")
         );
-    }
-
-    #[test]
-    fn transport_defaults_to_responses_when_only_grok_set() {
-        let cfg = Config::from_env_map([("GROK_SEARCH_API_KEY", "xai-fake")]);
-        assert_eq!(cfg.transport, Transport::Responses);
-    }
-
-    #[test]
-    fn transport_chat_completions_when_only_compat_set() {
-        let cfg = Config::from_env_map([
-            ("OPENAI_COMPATIBLE_API_URL", "https://example.com/v1"),
-            ("OPENAI_COMPATIBLE_API_KEY", "sk-fake"),
-        ]);
-        assert_eq!(cfg.transport, Transport::ChatCompletions);
-    }
-
-    #[test]
-    fn transport_prefers_grok_when_both_set() {
-        let cfg = Config::from_env_map([
-            ("GROK_SEARCH_API_KEY", "xai-fake"),
-            ("OPENAI_COMPATIBLE_API_URL", "https://example.com/v1"),
-            ("OPENAI_COMPATIBLE_API_KEY", "sk-fake"),
-        ]);
-        assert_eq!(cfg.transport, Transport::Responses);
     }
 }

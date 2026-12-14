@@ -59,11 +59,13 @@ async fn session_id_reaches_both_ai_transports_and_stays_stable() {
         let mut env = vec![("GROK_SEARCH_SESSION_ID", "conversation-test-123")];
         if compatible {
             env.extend([
+                ("GROK_SEARCH_AI_PROVIDER", "openai_compatible"),
                 ("OPENAI_COMPATIBLE_API_URL", url.as_str()),
                 ("OPENAI_COMPATIBLE_API_KEY", "test-key"),
             ]);
         } else {
             env.extend([
+                ("GROK_SEARCH_AI_PROVIDER", "grok"),
                 ("GROK_SEARCH_URL", url.as_str()),
                 ("GROK_SEARCH_API_KEY", "test-key"),
             ]);
@@ -106,6 +108,7 @@ fn session_id_configuration_rejects_invalid_header_values_without_echoing_them()
         "secret\u{7f}",
     ] {
         let config = Config::from_env_map([
+            ("GROK_SEARCH_AI_PROVIDER", "grok"),
             ("GROK_SEARCH_API_KEY", "key"),
             ("GROK_SEARCH_SESSION_ID", invalid),
         ]);
@@ -144,6 +147,7 @@ async fn missing_or_blank_session_id_does_not_send_a_header() {
     let (url, server) = gateway(vec![(200, json!({"output_text":"OK"})); 2]);
     for session in [None, Some("   ")] {
         let mut env = vec![
+            ("GROK_SEARCH_AI_PROVIDER", "grok"),
             ("GROK_SEARCH_API_KEY", "key"),
             ("GROK_SEARCH_URL", url.as_str()),
         ];
@@ -164,6 +168,7 @@ async fn session_id_echoed_in_an_upstream_error_is_redacted() {
     let session = "private-session-\"quoted\"";
     let (url, server) = gateway(vec![(400, json!({"error": session}))]);
     let config = Config::from_env_map([
+        ("GROK_SEARCH_AI_PROVIDER", "grok"),
         ("GROK_SEARCH_API_KEY", "key"),
         ("GROK_SEARCH_URL", url.as_str()),
         ("GROK_SEARCH_SESSION_ID", session),
@@ -193,11 +198,13 @@ async fn session_id_is_preserved_through_key_rotation_and_retry() {
         ];
         if compatible {
             env.extend([
+                ("GROK_SEARCH_AI_PROVIDER", "openai_compatible"),
                 ("OPENAI_COMPATIBLE_API_URL", url.as_str()),
                 ("OPENAI_COMPATIBLE_API_KEY", "first-key,second-key"),
             ]);
         } else {
             env.extend([
+                ("GROK_SEARCH_AI_PROVIDER", "grok"),
                 ("GROK_SEARCH_URL", url.as_str()),
                 ("GROK_SEARCH_API_KEY", "first-key,second-key"),
             ]);

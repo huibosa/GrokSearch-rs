@@ -1,6 +1,8 @@
 use std::fs;
 
-use grok_search_rs::config::{self, AuthMode, Config, ConfigFileState, InitOutcome, Transport};
+use grok_search_rs::config::{
+    self, AiProviderKind, AuthMode, Config, ConfigFileState, InitOutcome,
+};
 use tempfile::tempdir;
 
 #[test]
@@ -40,7 +42,8 @@ fn config_reads_oauth_auth_mode_from_env() {
     let cfg = Config::from_env_map([("GROK_SEARCH_AUTH_MODE", "oauth")]);
 
     assert_eq!(cfg.grok_auth_mode, AuthMode::OAuth);
-    assert_eq!(cfg.transport, Transport::Responses);
+    // Auth mode is a Grok credential concern; it selects nothing by itself.
+    assert_eq!(cfg.ai_provider, AiProviderKind::Deepseek);
 }
 
 #[test]
@@ -51,15 +54,19 @@ fn unknown_auth_mode_falls_back_to_api_key() {
 }
 
 #[test]
-fn oauth_transport_wins_over_openai_compatible_config() {
+fn explicit_selection_wins_over_oauth_and_compat_credentials() {
+    // The old inference let OAuth force the Responses transport even when
+    // OpenAI-compatible credentials were configured. Under explicit
+    // selection, auth mode (like any credential) selects nothing.
     let cfg = Config::from_env_map([
         ("GROK_SEARCH_AUTH_MODE", "oauth"),
+        ("GROK_SEARCH_AI_PROVIDER", "openai_compatible"),
         ("OPENAI_COMPATIBLE_API_URL", "https://example.com/v1"),
         ("OPENAI_COMPATIBLE_API_KEY", "sk-fake"),
     ]);
 
     assert_eq!(cfg.grok_auth_mode, AuthMode::OAuth);
-    assert_eq!(cfg.transport, Transport::Responses);
+    assert_eq!(cfg.ai_provider, AiProviderKind::OpenAiCompatible);
 }
 
 #[test]

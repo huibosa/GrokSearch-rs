@@ -10,7 +10,9 @@ use std::sync::{Arc, Mutex};
 use url::Url;
 
 #[test]
-fn service_requires_grok_search_api_key() {
+fn service_without_configuration_requires_the_default_providers_key() {
+    // The default AI Search Provider is deepseek, so a credential-free config
+    // fails closed on the TokenHub key — not on a Grok key it never needed.
     let cfg = grok_search_rs::config::Config::from_env_map([] as [(&str, &str); 0]);
     let result = SearchService::new(cfg);
 
@@ -19,7 +21,7 @@ fn service_requires_grok_search_api_key() {
         .err()
         .unwrap()
         .to_string()
-        .contains("GROK_SEARCH_API_KEY"));
+        .contains("TOKENHUB_API_KEY"));
 }
 
 #[tokio::test]
