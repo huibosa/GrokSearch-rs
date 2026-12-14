@@ -2713,12 +2713,50 @@ fn ai_error_reason(provider: AiProviderKind, err: &GrokSearchError) -> String {
     }
 }
 
+/// A successful AI response that is not a Verifiable Answer maps to a stable
+/// `fallback_reason` identifier, prefixed with the selected provider so the
+/// reason names the integration that could not be verified.
+///
+/// The DeepSeek gate (spec #2) walks the structural requirements in order —
+/// an actual search action, a complete end-turn, substantive text, and at
+/// least one valid native source — so each unverifiable shape names its most
+/// fundamental failure: knowledge-only answers and planning-only narration
+/// never searched, a response ending at another tool call is incomplete even
+/// when sources exist, and a search whose every operation errored is a failed
+/// search rather than a merely source-less one.
+///
+/// Grok and OpenAI-compatible verification rules are not tightened by spec #2:
+/// outside DeepSeek selection the content/sources checks stand exactly as
+/// before, whatever the evidence fields report.
 fn ai_unverifiable_reason(provider: AiProviderKind, response: &SearchResponse) -> Option<String> {
+    let prefix = provider.as_str();
+    if provider == AiProviderKind::Deepseek {
+        if !response.evidence.searched {
+            return Some(format!("{prefix}_no_search"));
+        }
+        if !response.evidence.end_turn {
+            return Some(format!("{prefix}_incomplete_response"));
+        }
+        if response.content.trim().is_empty() {
+            return Some(format!("{prefix}_content_empty"));
+        }
+        if response.sources.is_empty() {
+            return Some(format!(
+                "{prefix}_{}",
+                if response.evidence.search_failed {
+                    "search_failed"
+                } else {
+                    "sources_empty"
+                }
+            ));
+        }
+        return None;
+    }
     if response.content.trim().is_empty() {
-        return Some(format!("{}_content_empty", provider.as_str()));
+        return Some(format!("{prefix}_content_empty"));
     }
     if response.sources.is_empty() {
-        return Some(format!("{}_sources_empty", provider.as_str()));
+        return Some(format!("{prefix}_sources_empty"));
     }
     None
 }
