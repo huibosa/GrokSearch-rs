@@ -167,6 +167,15 @@ pub async fn post_json(
         .map_err(|failure| failure.error)
 }
 
+/// How an AI request authenticates. All schemes share the same bounded
+/// retry/deadline/redaction discipline below.
+pub(crate) enum AiAuthScheme {
+    /// `Authorization: Bearer <token>` (Grok Responses, OpenAI-compatible).
+    Bearer,
+    /// `x-api-key: <token>` (TokenHub's Anthropic-compatible Messages path).
+    XApiKey,
+}
+
 /// One bounded AI attempt sequence. Key failover and transient retries share
 /// the caller's deadline; the retry counter never resets when keys rotate.
 #[allow(clippy::too_many_arguments)]
@@ -178,6 +187,8 @@ pub(crate) async fn post_ai_json(
     label: &str,
     deadline: tokio::time::Instant,
     session_id: Option<&reqwest::header::HeaderValue>,
+    scheme: AiAuthScheme,
+    extra_headers: &[(&'static str, &'static str)],
 ) -> Result<Value> {
     let timeout = || GrokSearchError::Timeout(format!("{label} request deadline reached"));
     let count = credential.credential_count().max(1);
@@ -198,9 +209,15 @@ pub(crate) async fn post_ai_json(
             return Err(timeout());
         }
         let token = &tokens[(start + offset) % count];
-        let mut request = client.post(endpoint).bearer_auth(token).json(body);
+        let mut request = match scheme {
+            AiAuthScheme::Bearer => client.post(endpoint).bearer_auth(token).json(body),
+            AiAuthScheme::XApiKey => client.post(endpoint).header("x-api-key", token).json(body),
+        };
         if let Some(value) = session_id {
             request = request.header("x-opencode-session", value);
+        }
+        for (name, value) in extra_headers {
+            request = request.header(*name, *value);
         }
         let result = tokio::time::timeout_at(deadline, send_json(request, label))
             .await
@@ -209,6 +226,7 @@ pub(crate) async fn post_ai_json(
             Ok(value) => return Ok(value),
             Err(mut failure) => {
                 failure.error = redact_ai_error(failure.error, &tokens, session_id);
+                failure.error = classify_auth_status(&scheme, failure.status, failure.error);
                 if failure
                     .status
                     .is_some_and(crate::providers::keyring::is_key_scoped_status)
@@ -243,7 +261,33 @@ pub(crate) async fn post_ai_json(
     }
 }
 
-fn redact_ai_error(
+/// Reclassify an upstream HTTP status as an authentication failure on the
+/// `x-api-key` path. TokenHub's Anthropic-compatible Messages endpoint reports
+/// an invalid (401) or unauthorized (403) key as a plain status error, which
+/// `send_json` normalizes to `Provider`; classifying it as `Auth` here lets the
+/// service mapping report `deepseek_auth_error` for the selected provider
+/// instead of a generic provider failure. Scoped to the `x-api-key` path on
+/// purpose: Bearer-path providers (Grok, OpenAI-compatible) keep their
+/// existing `Provider` classification, and the status-driven rotation and
+/// transient-retry ladder above are untouched — 401/403 are neither transient
+/// nor retried.
+fn classify_auth_status(
+    scheme: &AiAuthScheme,
+    status: Option<u16>,
+    error: GrokSearchError,
+) -> GrokSearchError {
+    match (scheme, status, error) {
+        (AiAuthScheme::XApiKey, Some(401 | 403), GrokSearchError::Provider(text)) => {
+            GrokSearchError::Auth(text)
+        }
+        (_, _, other) => other,
+    }
+}
+
+/// Redact every configured secret from an AI error's text. Shared by the wire
+/// path (`post_ai_json` failures) and providers that surface upstream text
+/// after the wire call succeeded (e.g. DeepSeek's HTTP-200 embedded errors).
+pub(crate) fn redact_ai_error(
     error: GrokSearchError,
     tokens: &[String],
     session_id: Option<&reqwest::header::HeaderValue>,
@@ -268,6 +312,7 @@ fn redact_ai_error(
         GrokSearchError::Provider(text) => GrokSearchError::Provider(redact(text)),
         GrokSearchError::Timeout(text) => GrokSearchError::Timeout(redact(text)),
         GrokSearchError::Parse(text) => GrokSearchError::Parse(redact(text)),
+        GrokSearchError::Auth(text) => GrokSearchError::Auth(redact(text)),
         other => other,
     }
 }

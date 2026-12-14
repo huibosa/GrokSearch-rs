@@ -1,0 +1,96 @@
+{
+  "id": "msg_sanitized_partial",
+  "type": "message",
+  "role": "assistant",
+  "model": "deepseek/deepseek-flash",
+  "content": [
+    {
+      "type": "thinking",
+      "thinking": "<redacted-opaque>",
+      "signature": "<redacted-opaque>"
+    },
+    {
+      "type": "server_tool_use",
+      "caller": { "type": "direct" },
+      "id": "call_00_sanitized",
+      "name": "web_search",
+      "input": { "query": "tokenhub deepseek web search documentation" }
+    },
+    {
+      "type": "web_search_tool_result",
+      "content": [
+        {
+          "type": "web_search_result",
+          "url": "https://cloud.tencent.com/document/product/1823/132358#1",
+          "title": "联网搜索_腾讯云",
+          "page_age": "2026/12/10 14:43:00",
+          "encrypted_content": "<redacted-opaque>",
+          "snippet": "联网搜索是 TokenHub 提供的模型增强能力。"
+        },
+        {
+          "type": "web_search_result",
+          "url": "https://cloud.tencent.com/document/product/1823/132248#1",
+          "title": "DeepSeek 调用指南",
+          "page_age": null,
+          "encrypted_content": "<redacted-opaque>",
+          "snippet": "DeepSeek 模型调用说明。"
+        }
+      ]
+    },
+    {
+      "type": "server_tool_use",
+      "caller": { "type": "direct" },
+      "id": "call_01_sanitized",
+      "name": "web_search",
+      "input": { "query": "tokenhub web_search_20250305 message protocol" }
+    },
+    {
+      "type": "web_search_tool_result",
+      "content": [
+        {
+          "type": "web_search_result",
+          "url": "https://www.tencentcloud.com/document/product/1300/80633#3",
+          "title": "DeepSeek API Guide (EN)",
+          "page_age": null,
+          "encrypted_content": "<redacted-opaque>",
+          "snippet": "DeepSeek guide with the documented web search tool."
+        },
+        {
+          "type": "web_search_result",
+          "url": "https://cloud.tencent.com/document/product/1823/135874#2",
+          "title": "Messages 协议字段",
+          "page_age": null,
+          "encrypted_content": "<redacted-opaque>",
+          "snippet": "TokenHub Anthropic Messages 协议参考。"
+        }
+      ]
+    },
+    {
+      "type": "server_tool_use",
+      "caller": { "type": "direct" },
+      "id": "call_02_sanitized",
+      "name": "web_search",
+      "input": { "query": "tokenhub deepseek pricing" }
+    },
+    {
+      "type": "web_search_tool_result",
+      "content": [
+        { "type": "web_search_tool_result_error", "error_code": "max_uses_exceeded" }
+      ]
+    },
+    {
+      "type": "text",
+      "text": "I'll look this up."
+    },
+    {
+      "type": "text",
+      "text": "## Official documentation\n\n| Doc | Link |\n|---|---|\n| Web search (main guide) | https://cloud.tencent.com/document/product/1823/132358 |\n| DeepSeek guide | https://cloud.tencent.com/document/product/1823/132248 |\n| Protocol fields | https://cloud.tencent.com/document/product/1823/135874#2 |\n\nThe web-search guide documents the `web_search_20250305` tool on the Anthropic-compatible Messages path."
+    }
+  ],
+  "stop_reason": "end_turn",
+  "usage": {
+    "input_tokens": 6256,
+    "output_tokens": 246,
+    "server_tool_use": { "web_search_requests": 3 }
+  }
+}

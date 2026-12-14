@@ -7,8 +7,10 @@ pub struct SearchRequest {
     pub system: Option<String>,
     pub messages: Vec<SearchMessage>,
     pub tools: Vec<SearchTool>,
-    /// Optional reasoning effort for Grok / OpenAI-compatible gateways.
-    /// Responses: `reasoning.effort`. Chat Completions: top-level `reasoning_effort`.
+    /// Optional reasoning effort for the selected AI Search Provider's
+    /// transport. Grok Responses: `reasoning.effort`. OpenAI-compatible Chat
+    /// Completions: top-level `reasoning_effort`. DeepSeek Messages:
+    /// `output_config.effort`.
     /// Values: `low` | `medium` | `high` | `xhigh`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_effort: Option<String>,
@@ -61,6 +63,30 @@ impl SearchTool {
 pub struct SearchResponse {
     pub content: String,
     pub sources: Vec<crate::model::source::Source>,
+    /// What the response structurally proves about retrieval and completion
+    /// (spec #2): the normalized AI response contract carries this so the
+    /// service can apply the Verifiable Answer gate without re-reading provider
+    /// payloads. Populated truthfully by every provider adapter; the gate
+    /// consults it only under DeepSeek selection — Grok and OpenAI-compatible
+    /// verification rules are unchanged.
+    pub evidence: SearchEvidence,
+}
+
+/// Structural search evidence and completion status extracted from a provider
+/// response. Defaults to all-`false`: a response that proves nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct SearchEvidence {
+    /// The response structurally shows an actual search action (DeepSeek: a
+    /// `server_tool_use` named `web_search` carrying a nonempty query). A
+    /// bare tool result or planning narration is not proof of a search.
+    pub searched: bool,
+    /// Every observed search operation failed: at least one error result and
+    /// no successful result payload.
+    pub search_failed: bool,
+    /// The response finished its turn (Messages `end_turn`, Responses
+    /// `completed`). A response that ended at a tool call, hit a limit, was
+    /// paused, or refused is not a complete answer.
+    pub end_turn: bool,
 }
 
 /// Structured retrieval filters shared by source providers.

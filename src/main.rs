@@ -1,6 +1,6 @@
 use std::io::{IsTerminal, Write};
 
-use grok_search_rs::config::{self, AuthMode, Config, InitOutcome};
+use grok_search_rs::config::{self, Config, InitOutcome};
 
 fn main() -> anyhow::Result<()> {
     build_runtime()?.block_on(async_main())
@@ -75,11 +75,14 @@ async fn async_main() -> anyhow::Result<()> {
 
     let cfg = Config::load();
 
-    // Detect interactive run with missing credentials and print a friendly
-    // onboarding guide instead of a cryptic error. MCP clients always pipe
-    // stdio, so a TTY here means the user ran the binary directly.
-    if cfg.grok_auth_mode == AuthMode::ApiKey
-        && cfg.grok_api_key.is_none()
+    // Interactive run: print a friendly onboarding guide instead of a cryptic
+    // error when the SELECTED provider's credential is missing. The selector
+    // is validated first, so a typo in GROK_SEARCH_AI_PROVIDER surfaces the
+    // configuration error instead of printing the guide and exiting
+    // successfully. MCP clients always pipe stdio, so a TTY here means the user
+    // ran the binary directly.
+    if grok_search_rs::service::stdio_startup(&cfg)?
+        == grok_search_rs::service::StdioStartup::MissingSelectedKey
         && std::io::stdin().is_terminal()
     {
         print_setup_guide();
@@ -179,14 +182,21 @@ fn print_setup_guide() {
 should be launched by an MCP client (Claude Code, Codex CLI, Gemini CLI,
 Cursor, VS Code, Windsurf, ...), not run directly.
 
-Required keys
-  GROK_SEARCH_API_KEY   xAI / Grok-compatible key   (https://x.ai/api)
-  TAVILY_API_KEY        Tavily fetch + map          (https://tavily.com)
-  FIRECRAWL_API_KEY     optional fetch fallback     (https://firecrawl.dev)
-  TINYFISH_API_KEY      optional free search+fetch  (https://tinyfish.ai)
-  EXA_API_KEY           optional semantic search    (https://exa.ai)
+AI Search Provider (default: deepseek — DeepSeek OEM via TokenHub Messages)
+  GROK_SEARCH_AI_PROVIDER   deepseek | grok | openai_compatible
+  TOKENHUB_API_KEY          TokenHub key, required when ai_provider = deepseek
+  TOKENHUB_API_URL          default: https://tokenhub.tencentmaas.com
+  TOKENHUB_MODEL            default: deepseek/deepseek-flash
+  GROK_SEARCH_API_KEY       xAI / Grok key, required only when ai_provider = grok
+  OPENAI_COMPATIBLE_*       gateway settings, only when ai_provider = openai_compatible
 
-OAuth alternative
+Source providers (optional)
+  TAVILY_API_KEY            Tavily fetch + map   (https://tavily.com)
+  FIRECRAWL_API_KEY         optional fetch fallback     (https://firecrawl.dev)
+  TINYFISH_API_KEY          optional free search+fetch  (https://tinyfish.ai)
+  EXA_API_KEY               optional semantic search    (https://exa.ai)
+
+OAuth alternative (grok selection only)
   grok-search-rs login
   Set GROK_SEARCH_AUTH_MODE=oauth in your MCP env or config.
   OAuth mode reuses Hermes' xAI client_id and may carry account / terms risk.
@@ -196,7 +206,7 @@ One-line install (Claude Code)
     "type": "stdio",
     "command": "grok-search-rs",
     "env": {
-      "GROK_SEARCH_API_KEY": "xai-...",
+      "TOKENHUB_API_KEY": "th-...",
       "TAVILY_API_KEY": "tvly-..."
     }
   }'

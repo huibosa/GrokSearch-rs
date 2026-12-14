@@ -6,7 +6,7 @@ GrokSearch-rs reads configuration from two sources, merged with the following pr
 2. **Global TOML config file** — `$GROK_SEARCH_CONFIG` if set, otherwise `<home>/.config/grok-search-rs/config.toml` on every platform. `<home>` is `$HOME` on Unix / Git Bash, `%USERPROFILE%` on native Windows shells (PowerShell, cmd).
 3. **Built-in defaults** (lowest).
 
-The config file is optional; missing files are skipped silently. See the [Config file](#config-file) section below for the TOML schema. The AI provider contract is intentionally narrow: configure a Grok/OpenAI-compatible root URL and the server calls `/v1/responses`.
+The config file is optional; missing files are skipped silently. See the [Config file](#config-file) section below for the TOML schema. The AI Search Provider is an explicit selection — `deepseek` (the default), `grok`, or `openai_compatible` — never inferred from which credentials happen to be present.
 
 > **Configuring the remote HTTP transport?** The server stores no credentials — each request supplies its keys as **HTTP headers**, not env. The variable tables in this document use **env-key names**; the header for each is in the mapping table under [Configuration channels](#configuration-channels-stdio-env-vs-remote-headers) directly below.
 
@@ -21,24 +21,29 @@ Both carry the **same configuration values** — only the delivery differs. Ever
 
 | Setting | stdio env key | remote HTTP header |
 |---|---|---|
+| AI Search Provider | `GROK_SEARCH_AI_PROVIDER` | `X-Grok-AI-Provider` |
+| TokenHub API key (DeepSeek) | `TOKENHUB_API_KEY` | `X-TokenHub-Api-Key` |
 | Grok API key | `GROK_SEARCH_API_KEY` | `X-Grok-Api-Key` |
 | Grok gateway URL | `GROK_SEARCH_URL` | `X-Grok-Base-Url` |
 | Grok model | `GROK_SEARCH_MODEL` | `X-Grok-Model` |
 | Upstream conversation ID | `GROK_SEARCH_SESSION_ID` | `X-Grok-Session-Id` |
 | Grok reasoning effort | `GROK_SEARCH_REASONING_EFFORT` | `X-Grok-Reasoning-Effort` |
+| OpenAI-compatible API key | `OPENAI_COMPATIBLE_API_KEY` | `X-Openai-Compatible-Api-Key` |
 | Tavily API key | `TAVILY_API_KEY` | `X-Tavily-Api-Key` |
 | Firecrawl API key | `FIRECRAWL_API_KEY` | `X-Firecrawl-Api-Key` |
 | TinyFish API key | `TINYFISH_API_KEY` | `X-Tinyfish-Api-Key` |
 | Exa API key | `EXA_API_KEY` | `X-Exa-Api-Key` |
 | GitHub token | `GITHUB_TOKEN` | `X-GitHub-Token` |
 
-Only the headers above are accepted — the caller's per-request secrets and conversation ID plus the gateway/model/reasoning that pair with the caller's key. Most other settings here (timeouts, budgets, enrichment knobs, Tavily/Firecrawl base URLs, feature toggles) are **operator-fixed**: set once in the server's own environment, never per request. `GROK_SEARCH_URL` / `GROK_SEARCH_MODEL` / `GROK_SEARCH_REASONING_EFFORT` have operator defaults too; the `X-Grok-Base-Url` / `X-Grok-Model` / `X-Grok-Reasoning-Effort` headers override them per request. **Two groups are stdio-only — stripped over HTTP, not operator-fixed:** OAuth (`GROK_SEARCH_AUTH_MODE` / `GROK_SEARCH_AUTH_FILE`) and the OpenAI-compatible chat-completions transport (`OPENAI_COMPATIBLE_API_URL` / `_API_KEY` / `_MODEL`). The remote server serves Grok **Responses** only; to run a chat-completions relay, use the stdio transport.
+Only the headers above are accepted — the caller's per-request provider selection, secrets, and conversation ID plus the gateway/model/reasoning that pair with the caller's key. Most other settings here (timeouts, budgets, enrichment knobs, Tavily/Firecrawl base URLs, feature toggles, and the TokenHub and OpenAI-compatible endpoints/models) are **operator-fixed**: set once in the server's own environment, never per request. `GROK_SEARCH_URL` / `GROK_SEARCH_MODEL` / `GROK_SEARCH_REASONING_EFFORT` have operator defaults too; the `X-Grok-Base-Url` / `X-Grok-Model` / `X-Grok-Reasoning-Effort` headers override them per request. **There is deliberately no TokenHub URL or model header** — a credentialed TokenHub request must not be redirectable to a caller-chosen host or model; `TOKENHUB_API_URL` / `TOKENHUB_MODEL` (and `OPENAI_COMPATIBLE_API_URL` / `_MODEL`) come from the operator environment only. **Stripped over HTTP — stdio-only:** OAuth (`GROK_SEARCH_AUTH_MODE` / `GROK_SEARCH_AUTH_FILE`). The cached-source namespace (`get_sources` continuation) is partitioned per tenant by the selected provider and its effective credential/endpoint, so tenants never read each other's sessions.
 
 For gateways that require a conversation ID (such as OpenCode Go), set
 `GROK_SEARCH_SESSION_ID` / `grok_session_id` locally, or send
 `X-Grok-Session-Id` on every HTTP tool call. It is forwarded as
 `x-opencode-session` to the AI upstream (Responses or local chat-completions),
-including `doctor` probes. Use one stable ID per conversation and the same ID
+including `doctor` probes. DeepSeek selection never forwards it — TokenHub
+Messages has no conversation header, so the setting is inert under `deepseek`.
+Use one stable ID per conversation and the same ID
 for `get_sources` continuation. No ID is generated by default; unset or
 space-only values omit the header. Values must be printable ASCII without
 control characters. Diagnostics expose only whether it is configured.
@@ -50,13 +55,13 @@ The header is `X-` + the env key in `Kebab-Case`, but a few names are historical
 
 ### Minimal setup — each transport
 
+The default AI Search Provider is `deepseek`; both examples configure TokenHub credentials. Switching to Grok or an OpenAI-compatible gateway is an explicit selector, not a different key set (see [AI Search Provider](#ai-search-provider)).
+
 Remote (hosted or self-hosted) — headers:
 
 ```bash
 claude mcp add --transport http grok-search-rs https://<host>/groksearch_rs/mcp \
-  --header "X-Grok-Api-Key: <key>" \
-  --header "X-Grok-Base-Url: https://<gateway>/v1" \
-  --header "X-Grok-Model: <model>" \
+  --header "X-TokenHub-Api-Key: th-..." \
   --header "X-Tavily-Api-Key: tvly-..."
 ```
 
@@ -68,9 +73,7 @@ Local (stdio) — the same values as `env`:
     "grok-search-rs": {
       "command": "grok-search-rs",
       "env": {
-        "GROK_SEARCH_API_KEY": "<key>",
-        "GROK_SEARCH_URL": "https://<gateway>/v1",
-        "GROK_SEARCH_MODEL": "<model>",
+        "TOKENHUB_API_KEY": "th-...",
         "TAVILY_API_KEY": "tvly-..."
       }
     }
@@ -78,7 +81,39 @@ Local (stdio) — the same values as `env`:
 }
 ```
 
-## Grok Responses
+## AI Search Provider
+
+`web_search` is served by exactly one AI Search Provider. Selection is explicit and never inferred from credentials: setting or removing any key never switches providers, and only the selected provider's credentials are required. Missing credentials for the selected provider fail directly with a clear error rather than substituting another provider.
+
+| Variable | Default | Description |
+|---|---|---|
+| `GROK_SEARCH_AI_PROVIDER` | `deepseek` | `deepseek` \| `grok` \| `openai_compatible`. Any other value is a configuration error at startup, not a silent default. |
+| `GROK_SEARCH_REASONING_EFFORT` | unset (provider default) | Shared across providers: `low` / `medium` / `high` / `xhigh`. Responses payload uses nested `reasoning.effort`; chat-completions uses top-level `reasoning_effort`; DeepSeek Messages uses `output_config.effort`. Overridable per request via `X-Grok-Reasoning-Effort` (HTTP) or the `web_search.reasoning_effort` tool arg (stdio + HTTP). |
+
+### DeepSeek via TokenHub Messages (the default)
+
+DeepSeek's model-mediated search is accessed through TokenHub's Anthropic-compatible Messages API using TokenHub's documented `web_search_20250305` / `web_search` tool.
+
+| Variable | Default | Description |
+|---|---|---|
+| `TOKENHUB_API_KEY` | required | TokenHub key. Accepts a comma-separated list for round-robin rotation with failover on key-scoped errors. |
+| `TOKENHUB_API_URL` | `https://tokenhub.tencentmaas.com` | TokenHub base URL (root, `/v1`, or full endpoint — normalized automatically). Requests post to `{base}/v1/messages`. |
+| `TOKENHUB_MODEL` | `deepseek/deepseek-flash` | Operator-controlled DeepSeek model. Authoritative: MCP-tool model arguments never select it, and there is deliberately no caller-supplied TokenHub model header on the remote transport. |
+
+Requests use the quality-first profile measured by the coding and academic experiments. It is fixed behavior, not configuration:
+
+- TokenHub's documented `web_search_20250305` / `web_search` tool is offered on every request. Grok tool switches (`GROK_SEARCH_WEB_SEARCH`, `GROK_SEARCH_X_SEARCH`) cannot remove or alter it.
+- `output_config.effort` defaults to `high`; the shared `GROK_SEARCH_REASONING_EFFORT` vocabulary overrides it. Thinking stays enabled either way.
+- Temperature 0.5, `max_tokens: 16384`, non-streaming Messages.
+- Authentication uses `x-api-key` plus `anthropic-version: 2023-06-01` on the Messages endpoint.
+
+An answer is accepted only as a Verifiable Answer — an actual search action, a complete end-turn response, substantive text, and at least one valid native source (see [ARCHITECTURE.md](ARCHITECTURE.md#verifiable-answer-deepseek-gate)). Unverifiable outcomes and failed calls route to the unchanged Source Provider fallback with `deepseek_`-prefixed reasons. Grok-only settings (model, URL, OAuth mode, session ID, web-search and X-search toggles) are inert under DeepSeek selection.
+
+Remote HTTP: callers select the provider per request with `X-Grok-AI-Provider` and pass their TokenHub key with `X-TokenHub-Api-Key`. The TokenHub endpoint and model are operator-fixed — there is deliberately no caller header for either.
+
+## Grok Responses (explicit selection)
+
+Select with `GROK_SEARCH_AI_PROVIDER=grok`. `GROK_SEARCH_API_KEY` (or OAuth) is required only under this selection.
 
 | Variable | Default | Description |
 |---|---|---|
@@ -86,16 +121,16 @@ Local (stdio) — the same values as `env`:
 | `GROK_SEARCH_API_KEY` | required in `api_key` mode | Bearer token for the configured Grok-compatible gateway. |
 | `GROK_SEARCH_AUTH_FILE` | `<home>/.config/grok-search-rs/auth.json` | Optional OAuth token file override. |
 | `GROK_SEARCH_URL` | `https://api.x.ai` | Root URL, `/v1` base URL, or endpoint-like URL. The service normalizes it to a `/v1` base. |
-| `GROK_SEARCH_MODEL` | `grok-4.3` | Model sent in the Responses payload. |
-| `GROK_SEARCH_REASONING_EFFORT` | unset (provider default) | Optional reasoning intensity: `low` / `medium` / `high` / `xhigh` (model-dependent). Responses payload uses nested `reasoning.effort`; chat-completions uses top-level `reasoning_effort`. Overridable per request via `X-Grok-Reasoning-Effort` (HTTP) or the `web_search.reasoning_effort` tool arg (stdio + HTTP). |
-| `GROK_SEARCH_WEB_SEARCH` | `true` | Sends Responses `{"type":"web_search"}`. |
-| `GROK_SEARCH_X_SEARCH` | `false` | Sends Responses `{"type":"x_search"}` only when enabled. |
+| `GROK_SEARCH_MODEL` | `grok-4.3` | Model sent in the Responses payload. Grok selection only; inert under DeepSeek. |
+| `GROK_SEARCH_WEB_SEARCH` | `true` | Sends Responses `{"type":"web_search"}`. Grok selection only. |
+| `GROK_SEARCH_X_SEARCH` | `false` | Sends Responses `{"type":"x_search"}` only when enabled. Grok selection only. |
 
 Boolean values accept `1`, `true`, or `yes` as enabled. Any other value is treated as disabled.
 
 Example:
 
 ```bash
+GROK_SEARCH_AI_PROVIDER=grok
 GROK_SEARCH_API_KEY=...
 GROK_SEARCH_URL=https://api.x.ai
 GROK_SEARCH_MODEL=grok-4.3
@@ -104,7 +139,7 @@ GROK_SEARCH_X_SEARCH=false
 
 The example above calls `https://api.x.ai/v1/responses`.
 
-### OAuth mode
+### OAuth mode (Grok selection)
 
 OAuth mode keeps the normal Responses payload and only changes where the Bearer token comes from. The binary handles login and MCP stdio; it does not start a background HTTP proxy.
 
@@ -125,10 +160,27 @@ Minimal Codex config:
 command = "grok-search-rs"
 
 [mcp_servers.grok-search-rs.env]
+GROK_SEARCH_AI_PROVIDER = "grok"
 GROK_SEARCH_AUTH_MODE = "oauth"
 GROK_SEARCH_MODEL = "grok-4.3"
 GROK_SEARCH_WEB_SEARCH = "true"
 ```
+
+## OpenAI-compatible (explicit selection)
+
+Select with `GROK_SEARCH_AI_PROVIDER=openai_compatible`. Suitable for any OpenAI-compatible relay (one-api, vLLM, LiteLLM, marybrown, Perplexity-style gateways, etc.) that serves `/v1/chat/completions`. Setting these variables alone selects nothing — the explicit selector does.
+
+| Variable | Default | Description |
+|---|---|---|
+| `OPENAI_COMPATIBLE_API_URL` | required | Root, `/v1`, or full-endpoint URL; normalized automatically. |
+| `OPENAI_COMPATIBLE_API_KEY` | required | Bearer token for the relay. |
+| `OPENAI_COMPATIBLE_MODEL` | falls back to `GROK_SEARCH_MODEL` | Model name to send. |
+
+Notes:
+
+- `GROK_SEARCH_WEB_SEARCH=true` (default) appends `tools:[{"type":"web_search"}]` to the payload. Relays that auto-search server-side simply ignore it.
+- `GROK_SEARCH_X_SEARCH=true` is silently ignored on this transport (a one-line stderr warning prints at startup); `x_search` only exists on the Responses API.
+- Source extraction reads four parallel paths and de-duplicates by URL: OpenAI `annotations[].url_citation`, Perplexity-style `citations`, top-level `search_sources[]`, and inline `[[n]](url)` markers. Inline-cited URLs are listed first.
 
 ## Tavily
 
@@ -137,8 +189,8 @@ GROK_SEARCH_WEB_SEARCH = "true"
 | `TAVILY_API_KEY` | unset | Enables Tavily-backed source enrichment, fallback, fetch, and map. Accepts a single key or a comma-separated list (`tvly-a,tvly-b`); multiple keys rotate round-robin per request, with automatic failover to the next key on key-scoped errors (HTTP 401/403/429/432/433). |
 | `TAVILY_API_URL` | `https://api.tavily.com` | Tavily API base URL. |
 | `TAVILY_ENABLED` | `true` | Optional override. Set to `false` only when you want to disable Tavily even if `TAVILY_API_KEY` is configured. |
-| `GROK_SEARCH_EXTRA_SOURCES` | `3` | Adds enrichment sources after a verifiable Grok result, served by the first source-chain provider with results. Set `0` to disable enrichment. |
-| `GROK_SEARCH_FALLBACK_SOURCES` | `5` | Number of fallback sources to cache when Grok is unverifiable. |
+| `GROK_SEARCH_EXTRA_SOURCES` | `3` | Adds enrichment sources after a verifiable AI answer, served by the first source-chain provider with results. Set `0` to disable enrichment. |
+| `GROK_SEARCH_FALLBACK_SOURCES` | `5` | Number of fallback sources to cache when the selected AI Search Provider is unverifiable. |
 
 ## Firecrawl
 
@@ -182,7 +234,7 @@ Semantic (embeddings-first) search with native `includeDomains` / `excludeDomain
 | `EXA_API_URL` | `https://api.exa.ai` | Exa API base URL. |
 | `EXA_ENABLED` | `true` | Optional override. Set to `false` to disable Exa even if a key is configured. |
 
-`web_search`'s `category` parameter maps to Exa's `category` field: `company`, `publication`, `news`, `personal site`, `people`, or `financial report`. The `company` and `people` categories cannot be combined with `recency_days`; `people` also rejects `exclude_domains`, following [Exa’s API restrictions](https://exa.ai/docs/reference/search). Invalid combinations fail before calling any provider. `publication` returns research papers (arXiv, journals, proceedings) and also asks Grok to prefer peer-reviewed papers and arXiv preprints. Exa is the only provider with a category filter, so a categorized request needs `EXA_API_KEY`; without it the request gets no supplemental sources. The reason (Exa missing, failing, or empty, plus every skipped provider) is named in the zero-source error when Grok also fails, and in a `no supplemental sources for category=…` stderr line when Grok still answers.
+`web_search`'s `category` parameter maps to Exa's `category` field: `company`, `publication`, `news`, `personal site`, `people`, or `financial report`. The `company` and `people` categories cannot be combined with `recency_days`; `people` also rejects `exclude_domains`, following [Exa’s API restrictions](https://exa.ai/docs/reference/search). Invalid combinations fail before calling any provider. `publication` returns research papers (arXiv, journals, proceedings) and also asks the AI Search Provider to prefer peer-reviewed papers and arXiv preprints. Exa is the only provider with a category filter, so a categorized request needs `EXA_API_KEY`; without it the request gets no supplemental sources. The reason (Exa missing, failing, or empty, plus every skipped provider) is named in the zero-source error when the AI answer also fails, and in a `no supplemental sources for category=…` stderr line when the AI provider still answers.
 
 ## Source chain
 
@@ -229,7 +281,7 @@ content; truncated sources carry a note pointing at `web_fetch(url)` /
 |---|---|---|
 | `GROK_SEARCH_MAX_INLINE_SOURCES` | `5` | Maximum sources that carry inline `content` per `web_search` response; the rest return metadata only. |
 | `GROK_SEARCH_RESPONSE_MAX_CHARS` | `60000` | Whole-response character budget (answer + per-source metadata and inline content). Over-budget responses truncate inline content tail-first, then drop trailing sources (always keeping at least one) and set `truncated: true`. |
-| `GROK_SEARCH_USED_SOURCES_ONLY` | `false` | `web_search` lists only the sources the answer cites (`evidence: "cited"`) or Grok opened (`evidence: "opened"`), plus supplemental sources. The remaining search hits stay in the session cache: `sources_count` still counts them and `get_sources` returns them. Citations are recognized from `url_citation` annotations whose span covers answer text (on the OpenAI-compatible transport also annotations without indices) and from inline `[[n]](url)` links; Perplexity-style `citations` lists are not labelled, so on such relays only supplemental sources are returned. |
+| `GROK_SEARCH_USED_SOURCES_ONLY` | `false` | `web_search` lists only the sources the answer cites (`evidence: "cited"`) or the provider opened (`evidence: "opened"`), plus supplemental sources. The remaining search hits stay in the session cache: `sources_count` still counts them and `get_sources` returns them. Citations are recognized from `url_citation` annotations whose span covers answer text (on the OpenAI-compatible transport also annotations without indices), from inline `[[n]](url)` links, and — under DeepSeek — from answer URLs that match retrieved results; Perplexity-style `citations` lists are not labelled, so on such relays only supplemental sources are returned. |
 
 Reasoning-effort support is model-dependent; unsupported values may be rejected by the upstream. No effort is sent by default. Invalid local values warn and use the provider default; invalid HTTP overrides preserve the operator default.
 
@@ -263,6 +315,10 @@ Unknown keys are rejected by the loader — typos surface as parse errors instea
 
 | TOML key | Env equivalent |
 |---|---|
+| `ai_provider` | `GROK_SEARCH_AI_PROVIDER` |
+| `tokenhub_api_url` | `TOKENHUB_API_URL` |
+| `tokenhub_api_key` | `TOKENHUB_API_KEY` |
+| `tokenhub_model` | `TOKENHUB_MODEL` |
 | `grok_api_url` | `GROK_SEARCH_URL` |
 | `grok_api_key` | `GROK_SEARCH_API_KEY` |
 | `grok_auth_mode` | `GROK_SEARCH_AUTH_MODE` |
@@ -272,6 +328,9 @@ Unknown keys are rejected by the loader — typos surface as parse errors instea
 | `reasoning_effort` | `GROK_SEARCH_REASONING_EFFORT` |
 | `web_search_enabled` | `GROK_SEARCH_WEB_SEARCH` |
 | `x_search_enabled` | `GROK_SEARCH_X_SEARCH` |
+| `openai_compatible_api_url` | `OPENAI_COMPATIBLE_API_URL` |
+| `openai_compatible_api_key` | `OPENAI_COMPATIBLE_API_KEY` |
+| `openai_compatible_model` | `OPENAI_COMPATIBLE_MODEL` |
 | `tavily_api_url` | `TAVILY_API_URL` |
 | `tavily_api_key` | `TAVILY_API_KEY` |
 | `tavily_enabled` | `TAVILY_ENABLED` |
@@ -300,31 +359,48 @@ Unknown keys are rejected by the loader — typos surface as parse errors instea
 | `response_max_chars` | `GROK_SEARCH_RESPONSE_MAX_CHARS` |
 | `used_sources_only` | `GROK_SEARCH_USED_SOURCES_ONLY` |
 
-Example — minimum useful file:
+Example — minimum useful file (default DeepSeek selection):
 
 ```toml
-grok_api_key   = "xai-..."
-tavily_api_key = "tvly-..."
-grok_model     = "grok-4.3"
+tokenhub_api_key = "th-..."
+tavily_api_key   = "tvly-..."
 ```
 
-Example — OAuth mode:
+Example — explicit Grok selection:
 
 ```toml
-grok_auth_mode = "oauth"
-grok_model     = "grok-4.3"
+ai_provider     = "grok"
+grok_api_key    = "xai-..."
+grok_model      = "grok-4.3"
+tavily_api_key  = "tvly-..."
+```
+
+Example — OAuth mode (Grok selection):
+
+```toml
+ai_provider     = "grok"
+grok_auth_mode  = "oauth"
+grok_model      = "grok-4.3"
 ```
 
 Example — full reference:
 
 ```toml
+ai_provider           = "deepseek"
+tokenhub_api_url      = "https://tokenhub.tencentmaas.com"
+tokenhub_api_key      = "th-..."
+tokenhub_model        = "deepseek/deepseek-flash"
 grok_api_url          = "https://api.x.ai"
 grok_api_key          = "xai-..."
 grok_auth_mode        = "api_key"
 # grok_auth_file      = "C:\\Users\\chen\\.config\\grok-search-rs\\auth.json"
 grok_model            = "grok-4.3"
+reasoning_effort      = "high"
 web_search_enabled    = true
 x_search_enabled      = false
+openai_compatible_api_url  = "https://your-gateway/v1"
+openai_compatible_api_key  = "sk-..."
+openai_compatible_model    = "grok-4.3-fast"
 tavily_api_url        = "https://api.tavily.com"
 tavily_api_key        = "tvly-..."
 tavily_enabled        = true
@@ -340,8 +416,8 @@ timeout_seconds       = 45
 
 ### AI key rotation and bounded retry
 
-`GROK_SEARCH_API_KEY`, `OPENAI_COMPATIBLE_API_KEY`, and `TAVILY_API_KEY` accept comma, full-width comma, semicolon, full-width semicolon, or whitespace-separated keys. Requests start round-robin; key-scoped errors (401/403/429) advance to the next key. Keep OAuth tokens in the OAuth credential store; OAuth remains a single-credential, single-attempt path.
+`GROK_SEARCH_API_KEY`, `TOKENHUB_API_KEY`, `OPENAI_COMPATIBLE_API_KEY`, and `TAVILY_API_KEY` accept comma, full-width comma, semicolon, full-width semicolon, or whitespace-separated keys. Requests start round-robin; key-scoped errors (401/403/429) advance to the next key. Keep OAuth tokens in the OAuth credential store; OAuth remains a single-credential, single-attempt path.
 
 AI transports retry 429, 5xx, and transport/body timeouts at most twice per logical call, with 250 ms then 1 s backoff. Retries stay on the current key for upstream-wide failures. The retry count does not reset when a key changes. `Retry-After` (seconds or HTTP date) is honored only when the wait fits inside the remaining request deadline. When the deadline expires, already retrieved source results can still provide a fallback. No retry grants a new timeout budget.
 
-An OpenAI-compatible gateway that returns an empty answer asking the client to run `web_search`, `plugin_web_search`, or `search_web` produces `grok_client_tool_call_required (<function names>)` instead of a generic parse failure. This is a diagnostic only: the server does not execute client-side tool calls or send a second chat-completions round. Configure a gateway that executes search server-side, or use the source fallback.
+An OpenAI-compatible gateway that returns an empty answer asking the client to run `web_search`, `plugin_web_search`, or `search_web` produces `openai_compatible_client_tool_call_required (<function names>)` instead of a generic parse failure. This is a diagnostic only: the server does not execute client-side tool calls or send a second chat-completions round. Configure a gateway that executes search server-side, or use the source fallback.

@@ -5,11 +5,12 @@ use tokio::sync::Mutex;
 use uuid::Uuid;
 
 use crate::cache::SourceCache;
-use crate::config::{AuthMode, Config};
+use crate::config::{AiProviderKind, AuthMode, Config};
 use crate::credentials::{OAuthCredential, StaticApiKeyCredential};
 use crate::error::{GrokSearchError, Result};
 use crate::model::search::{
-    ContentBlock, SearchFilters, SearchMessage, SearchRequest, SearchResponse, SearchTool,
+    ContentBlock, SearchEvidence, SearchFilters, SearchMessage, SearchRequest, SearchResponse,
+    SearchTool,
 };
 use crate::model::source::{is_junk_title, merge_sources, FetchedPage, Source};
 use crate::model::tool::{GetSourcesOutput, WebFetchOutput, WebSearchInput, WebSearchOutput};
@@ -71,6 +72,21 @@ impl AiProvider for crate::providers::openai_compatible::OpenAICompatProvider {
             self, request, deadline,
         )
         .await
+    }
+}
+
+#[async_trait]
+impl AiProvider for crate::providers::deepseek::DeepSeekProvider {
+    async fn search(&self, request: &SearchRequest) -> Result<SearchResponse> {
+        crate::providers::deepseek::DeepSeekProvider::search(self, request).await
+    }
+    async fn search_with_deadline(
+        &self,
+        request: &SearchRequest,
+        deadline: tokio::time::Instant,
+    ) -> Result<SearchResponse> {
+        crate::providers::deepseek::DeepSeekProvider::search_with_deadline(self, request, deadline)
+            .await
     }
 }
 
@@ -389,10 +405,12 @@ pub struct SearchService {
     ai: Arc<dyn AiProvider>,
     /// Model name written into every `SearchRequest` produced by the service.
     /// Resolved once from `config` at construction so each transport gets the
-    /// model it actually understands: `grok_model` for Responses, and
-    /// `openai_compatible_model` (falling back to `grok_model`) for the
-    /// chat-completions transport. Per-call overrides via `WebSearchInput.model`
-    /// still win.
+    /// model it actually understands: `tokenhub_model` for DeepSeek Messages,
+    /// `grok_model` for Responses, and `openai_compatible_model` (falling
+    /// back to `grok_model`) for the chat-completions transport. Per-call
+    /// overrides via `WebSearchInput.model` still win on Grok and
+    /// OpenAI-compatible selection; the DeepSeek provider always sends its
+    /// own `tokenhub_model`.
     default_model: String,
     /// Ordered source-provider chain (first usable answer wins), with
     /// `Missing` placeholders so diagnostics can name absent providers.
@@ -419,6 +437,63 @@ struct ProviderSet {
     source_router: Arc<crate::sources::SourceRouter>,
 }
 
+/// Validate the explicit AI Search Provider selector. An invalid selector is
+/// a configuration error, not a silent default: the operator's typo must fail
+/// closed instead of picking a provider they never asked for. Single source of
+/// that error for both [`stdio_startup`] and provider assembly (the stdio and
+/// per-request paths through [`SearchService::new`] / [`SearchService::for_request`]).
+pub fn validate_ai_provider_selector(config: &Config) -> Result<()> {
+    if let Some(raw) = &config.ai_provider_invalid {
+        return Err(GrokSearchError::InvalidConfig(format!(
+            "GROK_SEARCH_AI_PROVIDER must be one of \"deepseek\", \"grok\", or \"openai_compatible\"; got \"{raw}\""
+        )));
+    }
+    Ok(())
+}
+
+/// What interactive stdio startup does with a loaded [`Config`], decided
+/// before any service construction. Ordering is the contract: the selector is
+/// validated first, so an invalid `GROK_SEARCH_AI_PROVIDER` surfaces its
+/// configuration error even when the selected provider's key is also missing —
+/// previously the interactive path printed the onboarding guide and exited
+/// successfully without ever reporting the typo.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StdioStartup {
+    /// The selected provider's credential is missing. The binary prints the
+    /// friendly onboarding guide when stdin is a TTY; non-interactive callers
+    /// fall through to construction, which fails closed naming the key.
+    MissingSelectedKey,
+    /// Configuration is complete enough to construct the service.
+    Serve,
+}
+
+/// Decide interactive stdio startup for `config`. The binary calls this before
+/// the onboarding guide and service construction so both decisions happen
+/// exactly once, in this order: selector first, selected-provider key second.
+pub fn stdio_startup(config: &Config) -> Result<StdioStartup> {
+    validate_ai_provider_selector(config)?;
+    if selected_provider_key_missing(config) {
+        Ok(StdioStartup::MissingSelectedKey)
+    } else {
+        Ok(StdioStartup::Serve)
+    }
+}
+
+/// Whether the SELECTED AI Search Provider's credential is missing. Only that
+/// matters for the interactive onboarding guide: unselected providers' keys
+/// are never required.
+fn selected_provider_key_missing(config: &Config) -> bool {
+    match config.ai_provider {
+        AiProviderKind::Deepseek => config.tokenhub_api_key.is_none(),
+        AiProviderKind::Grok => {
+            config.grok_auth_mode == AuthMode::ApiKey && config.grok_api_key.is_none()
+        }
+        AiProviderKind::OpenAiCompatible => {
+            config.openai_compatible_api_key.is_none() || config.openai_compatible_api_url.is_none()
+        }
+    }
+}
+
 /// Build the credential-bearing providers for a given `config`, reusing the
 /// caller-supplied shared `http` client. Extracted verbatim from the original
 /// `SearchService::new` body so both the process-wide (stdio) and per-request
@@ -438,10 +513,29 @@ fn build_providers_with_grok(
     http: &reqwest::Client,
     grok_http: &reqwest::Client,
 ) -> Result<ProviderSet> {
-    use crate::config::Transport;
+    // An invalid selector is a configuration error, not a silent default.
+    // Checked here (the single provider-assembly point both the stdio and
+    // per-request paths go through) because `Config` parses without failing
+    // and records the invalid value instead.
+    validate_ai_provider_selector(config)?;
 
-    let ai: Arc<dyn AiProvider> = match config.transport {
-        Transport::Responses => {
+    let ai: Arc<dyn AiProvider> = match config.ai_provider {
+        // DeepSeek OEM via TokenHub Messages. The operator-fixed TokenHub
+        // base/model ride on the shared client — never the Grok-gateway
+        // (DNS-pinned) client, and never a caller-supplied URL.
+        AiProviderKind::Deepseek => {
+            let key = config
+                .tokenhub_api_key
+                .clone()
+                .ok_or(GrokSearchError::MissingConfig("TOKENHUB_API_KEY"))?;
+            Arc::new(crate::providers::deepseek::DeepSeekProvider::with_client(
+                http.clone(),
+                config.tokenhub_api_url.clone(),
+                key,
+                config.tokenhub_model.clone(),
+            ))
+        }
+        AiProviderKind::Grok => {
             let credential: Arc<dyn crate::credentials::CredentialProvider> =
                 match config.grok_auth_mode {
                     AuthMode::ApiKey => Arc::new(StaticApiKeyCredential::new(
@@ -475,7 +569,7 @@ fn build_providers_with_grok(
                 .with_session_id(config.grok_session_id.as_deref())?,
             )
         }
-        Transport::ChatCompletions => {
+        AiProviderKind::OpenAiCompatible => {
             let url = config
                 .openai_compatible_api_url
                 .clone()
@@ -490,7 +584,7 @@ fn build_providers_with_grok(
                 .unwrap_or_else(|| config.grok_model.clone());
             if config.x_search_enabled {
                 eprintln!(
-                    "grok-search-rs: x_search_enabled is ignored when using OPENAI_COMPATIBLE_* transport"
+                    "grok-search-rs: x_search_enabled is ignored when the OpenAI-compatible provider is selected"
                 );
             }
             Arc::new(
@@ -518,30 +612,50 @@ fn build_providers_with_grok(
     })
 }
 
-/// Non-reversible per-tenant namespace tag derived from the caller's primary
-/// key. Cache entries are stored under `tag:session_id` so one tenant can never
-/// read another tenant's cached `get_sources` pages on the shared HTTP process.
-/// For stdio (a single process key) the tag is constant, so behavior is
-/// unchanged. The gateway URL is part of the hash material: with arbitrary
-/// public gateways two tenants on different gateways may present the same
-/// opaque key string, and they must not share a cache namespace. Uses a
-/// SHA-256 prefix — never any fragment of the raw key. Explicit upstream
-/// conversation IDs also partition the namespace; continuation calls must use
-/// the same ID as the original search.
+/// Non-reversible per-tenant namespace tag derived from the SELECTED AI
+/// Search Provider's identity, effective credential, and effective endpoint.
+/// Cache entries are stored under `tag:session_id` so one tenant can never
+/// read another tenant's cached `get_sources` pages on the shared HTTP
+/// process. Unselected providers' credentials never touch the partition:
+/// adding or removing a foreign key must not reshuffle a tenant's namespace.
+/// Likewise inert-per-selection settings stay out: a Grok conversation ID
+/// partitions only Grok / OpenAI-compatible tenants (the selected providers
+/// that actually forward it), never a DeepSeek tenant. For stdio (a single
+/// process key) the tag is constant, so behavior is unchanged. The endpoint is
+/// part of the hash material because with arbitrary public gateways two
+/// tenants on different gateways may present the same opaque key string and
+/// must not share a namespace. Uses a SHA-256 prefix — never any fragment of
+/// the raw key.
 fn tenant_tag(config: &Config) -> String {
-    let key = config
-        .grok_api_key
-        .as_deref()
-        .or(config.openai_compatible_api_key.as_deref())
-        .unwrap_or("");
+    let (endpoint, key, session): (&str, &str, &str) = match config.ai_provider {
+        AiProviderKind::Deepseek => (
+            config.tokenhub_api_url.as_str(),
+            config.tokenhub_api_key.as_deref().unwrap_or(""),
+            // Grok conversation IDs are inert under DeepSeek selection.
+            "",
+        ),
+        AiProviderKind::Grok => (
+            config.grok_api_url.as_str(),
+            config.grok_api_key.as_deref().unwrap_or(""),
+            config.grok_session_id.as_deref().unwrap_or(""),
+        ),
+        AiProviderKind::OpenAiCompatible => (
+            config.openai_compatible_api_url.as_deref().unwrap_or(""),
+            config.openai_compatible_api_key.as_deref().unwrap_or(""),
+            // The compat transport also forwards the conversation header, so
+            // the ID partitions here exactly as it does for Grok.
+            config.grok_session_id.as_deref().unwrap_or(""),
+        ),
+    };
     if key.is_empty() {
         return "anon".to_string();
     }
     let material = format!(
-        "{}\n{}\n{}",
-        config.grok_api_url,
+        "{}\n{}\n{}\n{}",
+        config.ai_provider.as_str(),
+        endpoint,
         key,
-        config.grok_session_id.as_deref().unwrap_or("")
+        session
     );
     let digest = ring::digest::digest(&ring::digest::SHA256, material.as_bytes());
     digest.as_ref()[..8]
@@ -653,6 +767,9 @@ impl SearchService {
 
     pub fn fake_with_sources() -> Self {
         let config = Config::from_env_map([
+            // The fake AI provider below answers with Grok-labelled responses,
+            // so the selection must say grok for provenance to stay truthful.
+            ("GROK_SEARCH_AI_PROVIDER", "grok"),
             ("GROK_SEARCH_API_KEY", "fake-grok"),
             ("TAVILY_API_KEY", "fake-tavily"),
         ]);
@@ -718,6 +835,10 @@ impl SearchService {
         V: Into<String>,
     {
         let mut vars = vec![
+            // The fake AI provider stands in for Grok; an explicit selection
+            // keeps provenance truthful and lets overrides re-select another
+            // provider when a test wants to.
+            ("GROK_SEARCH_AI_PROVIDER".to_string(), "grok".to_string()),
             ("GROK_SEARCH_API_KEY".to_string(), "fake-grok".to_string()),
             ("TAVILY_API_KEY".to_string(), "fake-tavily".to_string()),
         ];
@@ -755,6 +876,7 @@ impl SearchService {
         router: crate::sources::SourceRouter,
     ) -> Self {
         let mut vars = vec![
+            ("GROK_SEARCH_AI_PROVIDER".to_string(), "grok".to_string()),
             ("GROK_SEARCH_API_KEY".to_string(), "fake-grok".to_string()),
             ("TAVILY_API_KEY".to_string(), "fake-tavily".to_string()),
         ];
@@ -862,6 +984,7 @@ impl SearchService {
         let response = match grok_result {
             Ok(response) => response,
             Err(err) => {
+                let reason = ai_error_reason(self.config.ai_provider, &err);
                 return self
                     .finalize_fallback(
                         deadline,
@@ -869,18 +992,26 @@ impl SearchService {
                         SearchResponse {
                             content: String::new(),
                             sources: Vec::new(),
+                            evidence: SearchEvidence::default(),
                         },
                         raw,
-                        &grok_error_reason(&err),
+                        &reason,
                         include_content,
                     )
                     .await;
             }
         };
 
-        if let Some(reason) = grok_unverifiable_reason(&response) {
+        if let Some(reason) = ai_unverifiable_reason(self.config.ai_provider, &response) {
             return self
-                .finalize_fallback(deadline, session_id, response, raw, reason, include_content)
+                .finalize_fallback(
+                    deadline,
+                    session_id,
+                    response,
+                    raw,
+                    &reason,
+                    include_content,
+                )
                 .await;
         }
 
@@ -953,7 +1084,7 @@ impl SearchService {
             content: response.content,
             sources_count,
             sources: out_sources,
-            search_provider: "grok_responses".to_string(),
+            search_provider: self.config.ai_provider.result_label().to_string(),
             fallback_used: false,
             fallback_reason: None,
             truncated,
@@ -1123,10 +1254,10 @@ impl SearchService {
         let mut fallback = sources;
         fallback.truncate(self.config.fallback_sources);
         let fallback = with_provider(fallback, fallback_label(origin));
-        // A metadata-only Grok response — citations but no prose — routes here
-        // as `grok_content_empty`, and its citations are real evidence. Merge
-        // them rather than dropping them: they keep their `grok_responses`
-        // label, exactly as on the success path.
+        // A metadata-only AI response — citations but no prose — routes here as
+        // `{provider}_content_empty`, and its citations are real evidence. Merge
+        // them rather than dropping them: they keep their native provider label,
+        // exactly as on the success path.
         let fallback = merge_sources(response.sources, fallback);
 
         // A degraded response with zero sources carries no evidence *and* no
@@ -1197,13 +1328,17 @@ impl SearchService {
         let cache_key = self.tenant_cache_key(&session_id);
         self.cache.lock().await.set(cache_key, fallback_arc.clone());
 
+        // Name the selected AI provider in the degraded-path text: under Grok
+        // selection these are the legacy strings unchanged, and no selection
+        // may describe another provider's behavior.
+        let provider_name = self.config.ai_provider.display_name();
         let content = if response.content.trim().is_empty() {
             format!(
-                "Grok Responses search did not return a verifiable answer. Source fallback returned {sources_count} source(s); evaluate them directly rather than treating any text as a verified answer."
+                "{provider_name} search did not return a verifiable answer. Source fallback returned {sources_count} source(s); evaluate them directly rather than treating any text as a verified answer."
             )
         } else {
             format!(
-                "Grok Responses returned an answer without verifiable search sources, so source fallback returned {sources_count} source(s). Original Grok answer was not treated as verified; evaluate the listed sources directly."
+                "{provider_name} returned an answer without verifiable search sources, so source fallback returned {sources_count} source(s). Original {provider_name} answer was not treated as verified; evaluate the listed sources directly."
             )
         };
 
@@ -1364,8 +1499,7 @@ impl SearchService {
     /// Runtime diagnostics with live connectivity probes against each configured backend.
     /// Returns provider availability flags, masked config, and per-provider reachability.
     pub async fn doctor(&self) -> serde_json::Value {
-        use crate::config::Transport;
-        let grok_probe = self.probe_grok().await;
+        let ai_probe = self.probe_ai().await;
         let tavily_probe = self.probe_chain_source("tavily").await;
         let exa_probe = self.probe_chain_source("exa").await;
         let tinyfish_probe = self.probe_chain_source("tinyfish").await;
@@ -1379,54 +1513,85 @@ impl SearchService {
             })
             .collect();
 
-        // Surface the AI transport that the service actually dispatches to so
-        // doctor() stays truthful when callers point us at an OpenAI-compatible
-        // gateway. The legacy "grok" node name is preserved for backward
-        // compatibility, but its fields are now sourced from `default_model`
-        // and the transport-appropriate API URL — never silently from
-        // `grok_model` / `grok_api_url` on the chat-completions path.
-        let (provider_label, ai_api_url, ai_x_search_enabled) = match self.config.transport {
-            Transport::Responses => (
-                "grok_responses",
-                self.config.grok_api_url.as_str(),
-                self.config.x_search_enabled,
-            ),
-            Transport::ChatCompletions => (
-                "openai_compatible",
-                self.config
-                    .openai_compatible_api_url
-                    .as_deref()
-                    .unwrap_or(""),
-                // x_search is silently ignored on the chat-completions transport
-                // (the gateway has no equivalent); report it as disabled rather
-                // than leaking a misleading config flag.
-                false,
-            ),
+        // The AI diagnostics node is provider-neutral: it carries the selected
+        // AI Search Provider's actual endpoint, model, and reachability, plus
+        // only the knobs that mean something under that selection. A DeepSeek
+        // deployment is never described under a Grok identity — neither by the
+        // node name nor by Grok-only settings like auth mode or tool toggles.
+        let provider_label = self.config.ai_provider.result_label();
+        let ai_api_url = match self.config.ai_provider {
+            AiProviderKind::Deepseek => self.config.tokenhub_api_url.clone(),
+            AiProviderKind::Grok => self.config.grok_api_url.clone(),
+            AiProviderKind::OpenAiCompatible => self
+                .config
+                .openai_compatible_api_url
+                .clone()
+                .unwrap_or_default(),
         };
+        let mut ai = serde_json::Map::new();
+        ai.insert("api_url".into(), serde_json::json!(ai_api_url));
+        ai.insert("model".into(), serde_json::json!(self.default_model));
+        ai.insert("reachable".into(), serde_json::json!(ai_probe.ok));
+        ai.insert("detail".into(), serde_json::json!(ai_probe.detail));
+        ai.insert(
+            "reasoning_effort".into(),
+            serde_json::json!(self.config.reasoning_effort),
+        );
+        match self.config.ai_provider {
+            // DeepSeek has no Grok-compatible knobs: the TokenHub endpoint,
+            // model, and key are the whole configuration surface, and the
+            // quality-first request profile is fixed rather than configurable.
+            AiProviderKind::Deepseek => {}
+            AiProviderKind::Grok => {
+                ai.insert(
+                    "auth_mode".into(),
+                    serde_json::json!(match self.config.grok_auth_mode {
+                        AuthMode::ApiKey => "api_key",
+                        AuthMode::OAuth => "oauth",
+                    }),
+                );
+                ai.insert(
+                    "auth_file".into(),
+                    serde_json::json!(self
+                        .config
+                        .grok_auth_file
+                        .clone()
+                        .or_else(crate::config::auth_path)
+                        .map(|path| path.display().to_string())
+                        .unwrap_or_else(|| "unavailable".to_string())),
+                );
+                ai.insert(
+                    "web_search_enabled".into(),
+                    serde_json::json!(self.config.web_search_enabled),
+                );
+                ai.insert(
+                    "x_search_enabled".into(),
+                    serde_json::json!(self.config.x_search_enabled),
+                );
+                ai.insert(
+                    "session_id_configured".into(),
+                    serde_json::json!(self.config.grok_session_id.is_some()),
+                );
+            }
+            AiProviderKind::OpenAiCompatible => {
+                // The chat-completions gateway honors the web-search tool
+                // switch and the conversation header. X-search has no
+                // equivalent there and is ignored, so it is not described.
+                ai.insert(
+                    "web_search_enabled".into(),
+                    serde_json::json!(self.config.web_search_enabled),
+                );
+                ai.insert(
+                    "session_id_configured".into(),
+                    serde_json::json!(self.config.grok_session_id.is_some()),
+                );
+            }
+        }
 
         serde_json::json!({
             "provider": provider_label,
             "transport": provider_label,
-            "grok": {
-                "api_url": ai_api_url,
-                "model": self.default_model,
-                "auth_mode": match self.config.grok_auth_mode {
-                    AuthMode::ApiKey => "api_key",
-                    AuthMode::OAuth => "oauth",
-                },
-                "auth_file": self.config
-                    .grok_auth_file
-                    .clone()
-                    .or_else(crate::config::auth_path)
-                    .map(|path| path.display().to_string())
-                    .unwrap_or_else(|| "unavailable".to_string()),
-                "web_search_enabled": self.config.web_search_enabled,
-                "x_search_enabled": ai_x_search_enabled,
-                "session_id_configured": self.config.grok_session_id.is_some(),
-                "reasoning_effort": self.config.reasoning_effort,
-                "reachable": grok_probe.ok,
-                "detail": grok_probe.detail,
-            },
+            "ai": serde_json::Value::Object(ai),
             "tavily": {
                 "api_url": self.config.tavily_api_url,
                 "enabled": self.config.tavily_enabled,
@@ -1495,9 +1660,14 @@ impl SearchService {
         }
     }
 
-    async fn probe_grok(&self) -> Probe {
+    async fn probe_ai(&self) -> Probe {
         // Mirror the real search shape so the probe doesn't fail the
-        // adapter's "web_search tool intent" pre-check.
+        // adapter's "web_search tool intent" pre-check. `self.ai` is the
+        // selected AI Search Provider, so the probe always exercises the
+        // provider the service actually dispatches to. Under DeepSeek the
+        // documented web-search tool rides on every request regardless of
+        // Grok tool switches, so the gate below only shapes Grok /
+        // OpenAI-compatible probes.
         let mut tools = Vec::new();
         if self.config.web_search_enabled {
             tools.push(SearchTool::web_search());
@@ -1517,7 +1687,12 @@ impl SearchService {
             .await
             .unwrap_or_else(|_| Err(GrokSearchError::Timeout("AI probe deadline reached".into())))
         {
-            Ok(_) => Probe::ok("grok responded"),
+            // Name the provider that answered: a DeepSeek probe never
+            // reports under a Grok identity.
+            Ok(_) => Probe::ok(format!(
+                "{} responded",
+                self.config.ai_provider.result_label()
+            )),
             Err(err) => Probe::failed(err.to_string()),
         }
     }
@@ -2595,17 +2770,19 @@ mod chain_tests {
     }
 }
 
-/// Pick the model the active transport actually understands. Responses speaks
-/// Grok-native model names (`grok_model`); the chat-completions gateway speaks
-/// whatever `OPENAI_COMPATIBLE_MODEL` declares, falling back to `grok_model`
-/// only when the operator hasn't set one. Resolved once at service
-/// construction so every outgoing `SearchRequest` carries the right default
-/// — preventing the chat path from silently shipping a Grok-only ID.
+/// Pick the model the selected AI Search Provider actually understands. Grok
+/// Responses speaks Grok-native model names (`grok_model`); the
+/// chat-completions gateway speaks whatever `OPENAI_COMPATIBLE_MODEL`
+/// declares, falling back to `grok_model` only when the operator hasn't set
+/// one; DeepSeek speaks `tokenhub_model` and never inherits a Grok-only ID.
+/// Resolved once at service construction so every outgoing `SearchRequest`
+/// carries the right default — retained Grok configuration can never corrupt
+/// DeepSeek requests with a Grok-only ID.
 fn resolve_default_model(config: &Config) -> String {
-    use crate::config::Transport;
-    match config.transport {
-        Transport::Responses => config.grok_model.clone(),
-        Transport::ChatCompletions => config
+    match config.ai_provider {
+        AiProviderKind::Deepseek => config.tokenhub_model.clone(),
+        AiProviderKind::Grok => config.grok_model.clone(),
+        AiProviderKind::OpenAiCompatible => config
             .openai_compatible_model
             .clone()
             .unwrap_or_else(|| config.grok_model.clone()),
@@ -2625,30 +2802,71 @@ fn fallback_label(origin: Option<&'static str>) -> String {
     format!("{}_fallback", origin.unwrap_or("tavily"))
 }
 
-/// Maps a failed Grok call to a stable `fallback_reason` identifier. Kept at
-/// enum-variant granularity on purpose, except client tool requests append
-/// their allowlisted function names. Distinguishing timeout / auth / parse
-/// from a generic provider failure is the diagnostically useful axis, while
-/// sub-parsing HTTP status codes out of `Provider(String)` would be fragile.
-/// `Provider` (and any other variant) preserves the legacy `grok_provider_error`.
-fn grok_error_reason(err: &GrokSearchError) -> String {
+/// Maps a failed selected-AI-provider call to a stable `fallback_reason`
+/// identifier, prefixed with the selected provider so the reason names the
+/// integration that actually failed. Kept at enum-variant granularity on
+/// purpose, except client tool requests append their allowlisted function
+/// names. Distinguishing timeout / auth / parse from a generic provider
+/// failure is the diagnostically useful axis, while sub-parsing HTTP status
+/// codes out of `Provider(String)` would be fragile. Under Grok selection
+/// these are the legacy `grok_*` identifiers unchanged.
+fn ai_error_reason(provider: AiProviderKind, err: &GrokSearchError) -> String {
+    let prefix = provider.as_str();
     match err {
         GrokSearchError::ClientSearchToolRequired(names) => {
-            format!("grok_client_tool_call_required ({names})")
+            format!("{prefix}_client_tool_call_required ({names})")
         }
-        GrokSearchError::Timeout(_) => "grok_timeout".into(),
-        GrokSearchError::OAuth(_) => "grok_auth_error".into(),
-        GrokSearchError::Parse(_) => "grok_parse_error".into(),
-        _ => "grok_provider_error".into(),
+        GrokSearchError::Timeout(_) => format!("{prefix}_timeout"),
+        GrokSearchError::Auth(_) | GrokSearchError::OAuth(_) => format!("{prefix}_auth_error"),
+        GrokSearchError::Parse(_) => format!("{prefix}_parse_error"),
+        _ => format!("{prefix}_provider_error"),
     }
 }
 
-fn grok_unverifiable_reason(response: &SearchResponse) -> Option<&'static str> {
+/// A successful AI response that is not a Verifiable Answer maps to a stable
+/// `fallback_reason` identifier, prefixed with the selected provider so the
+/// reason names the integration that could not be verified.
+///
+/// The DeepSeek gate (spec #2) walks the structural requirements in order —
+/// an actual search action, a complete end-turn, substantive text, and at
+/// least one valid native source — so each unverifiable shape names its most
+/// fundamental failure: knowledge-only answers and planning-only narration
+/// never searched, a response ending at another tool call is incomplete even
+/// when sources exist, and a search whose every operation errored is a failed
+/// search rather than a merely source-less one.
+///
+/// Grok and OpenAI-compatible verification rules are not tightened by spec #2:
+/// outside DeepSeek selection the content/sources checks stand exactly as
+/// before, whatever the evidence fields report.
+fn ai_unverifiable_reason(provider: AiProviderKind, response: &SearchResponse) -> Option<String> {
+    let prefix = provider.as_str();
+    if provider == AiProviderKind::Deepseek {
+        if !response.evidence.searched {
+            return Some(format!("{prefix}_no_search"));
+        }
+        if !response.evidence.end_turn {
+            return Some(format!("{prefix}_incomplete_response"));
+        }
+        if response.content.trim().is_empty() {
+            return Some(format!("{prefix}_content_empty"));
+        }
+        if response.sources.is_empty() {
+            return Some(format!(
+                "{prefix}_{}",
+                if response.evidence.search_failed {
+                    "search_failed"
+                } else {
+                    "sources_empty"
+                }
+            ));
+        }
+        return None;
+    }
     if response.content.trim().is_empty() {
-        return Some("grok_content_empty");
+        return Some(format!("{prefix}_content_empty"));
     }
     if response.sources.is_empty() {
-        return Some("grok_sources_empty");
+        return Some(format!("{prefix}_sources_empty"));
     }
     None
 }
@@ -3084,6 +3302,11 @@ impl AiProvider for FakeAiProvider {
             sources: vec![
                 Source::new("https://openai.com/news", "grok_responses").with_title("OpenAI News")
             ],
+            evidence: SearchEvidence {
+                searched: true,
+                end_turn: true,
+                ..Default::default()
+            },
         })
     }
 }
@@ -3118,89 +3341,225 @@ impl SourceProvider for FakeSourceProvider {
 }
 
 #[cfg(test)]
-mod transport_dispatch_tests {
+mod ai_provider_dispatch_tests {
     use super::*;
-    use crate::config::Transport;
+    use crate::config::AiProviderKind;
 
     #[test]
-    fn service_constructs_for_chat_completions_transport() {
+    fn service_constructs_grok_provider_with_explicit_selection() {
         let config = Config::from_env_map([
+            ("GROK_SEARCH_AI_PROVIDER", "grok"),
+            ("GROK_SEARCH_API_KEY", "xai-fake"),
+        ]);
+        assert_eq!(config.ai_provider, AiProviderKind::Grok);
+        let svc = SearchService::new(config).expect("service should build");
+        // Smoke: just ensure construction doesn't blow up. The actual provider
+        // type is hidden behind Arc<dyn AiProvider>; wire behavior is covered
+        // by the mock-gateway selection test and the adapter suites.
+        drop(svc);
+    }
+
+    #[test]
+    fn service_constructs_openai_compatible_provider_with_explicit_selection() {
+        let config = Config::from_env_map([
+            ("GROK_SEARCH_AI_PROVIDER", "openai_compatible"),
             ("OPENAI_COMPATIBLE_API_URL", "https://example.com/v1"),
             ("OPENAI_COMPATIBLE_API_KEY", "sk-fake"),
             ("OPENAI_COMPATIBLE_MODEL", "grok-4.3-fast"),
             ("TAVILY_API_KEY", "fake-tavily"),
         ]);
-        assert_eq!(config.transport, Transport::ChatCompletions);
+        assert_eq!(config.ai_provider, AiProviderKind::OpenAiCompatible);
         let svc = SearchService::new(config).expect("service should build");
-        // Smoke: just ensure construction doesn't blow up. The actual provider
-        // type is hidden behind Arc<dyn AiProvider>; we verify behavior in the
-        // ignored e2e probe (Task 7) and adapter unit tests (Tasks 3-4).
         drop(svc);
     }
 
     #[test]
-    fn service_rejects_chat_completions_without_url() {
-        let config = Config::from_env_map([("OPENAI_COMPATIBLE_API_KEY", "sk-fake")]);
-        // url missing -> falls back to Responses transport, which then needs
-        // GROK_SEARCH_API_KEY which is also missing -> MissingConfig.
-        assert!(SearchService::new(config).is_err());
+    fn credentials_alone_do_not_build_a_provider() {
+        // The old inference built a provider from whichever credentials were
+        // present. Now every one of these stays on the deepseek default and
+        // fails closed on the TokenHub key — no substitution.
+        for env in [
+            vec![("GROK_SEARCH_API_KEY", "xai-fake")],
+            vec![
+                ("OPENAI_COMPATIBLE_API_URL", "https://example.com/v1"),
+                ("OPENAI_COMPATIBLE_API_KEY", "sk-fake"),
+            ],
+            vec![
+                ("GROK_SEARCH_API_KEY", "xai-fake"),
+                ("OPENAI_COMPATIBLE_API_URL", "https://e.com/v1"),
+                ("OPENAI_COMPATIBLE_API_KEY", "sk-fake"),
+            ],
+        ] {
+            let config = Config::from_env_map(env.clone());
+            assert_eq!(config.ai_provider, AiProviderKind::Deepseek);
+            let err = match SearchService::new(config) {
+                Ok(_) => panic!("credentials must not select a provider: {env:?}"),
+                Err(err) => err,
+            };
+            assert!(err.to_string().contains("TOKENHUB_API_KEY"), "{err}");
+        }
     }
 
     #[test]
-    fn default_model_follows_chat_completions_when_compat_model_set() {
-        // Reproduces the regression: SearchService::build_search_request used
-        // to stamp `grok_model` into every SearchRequest, masking
-        // OPENAI_COMPATIBLE_MODEL on the chat-completions transport.
-        let config = Config::from_env_map([
+    fn missing_selected_credentials_fail_directly_for_each_provider() {
+        // grok selected, no key (api-key mode)
+        let err =
+            match SearchService::new(Config::from_env_map([("GROK_SEARCH_AI_PROVIDER", "grok")])) {
+                Ok(_) => panic!("grok without a key must fail"),
+                Err(err) => err,
+            };
+        assert!(err.to_string().contains("GROK_SEARCH_API_KEY"), "{err}");
+
+        // openai_compatible selected, no url
+        let err = match SearchService::new(Config::from_env_map([
+            ("GROK_SEARCH_AI_PROVIDER", "openai_compatible"),
+            ("OPENAI_COMPATIBLE_API_KEY", "sk-fake"),
+        ])) {
+            Ok(_) => panic!("openai_compatible without a url must fail"),
+            Err(err) => err,
+        };
+        assert!(
+            err.to_string().contains("OPENAI_COMPATIBLE_API_URL"),
+            "{err}"
+        );
+
+        // openai_compatible selected, no key
+        let err = match SearchService::new(Config::from_env_map([
+            ("GROK_SEARCH_AI_PROVIDER", "openai_compatible"),
+            ("OPENAI_COMPATIBLE_API_URL", "https://example.com/v1"),
+        ])) {
+            Ok(_) => panic!("openai_compatible without a key must fail"),
+            Err(err) => err,
+        };
+        assert!(
+            err.to_string().contains("OPENAI_COMPATIBLE_API_KEY"),
+            "{err}"
+        );
+
+        // deepseek selected (explicitly and by default), no TokenHub key
+        for selector in [Some("deepseek"), None] {
+            let mut env = vec![("GROK_SEARCH_API_KEY", "xai-fake")];
+            if let Some(value) = selector {
+                env.push(("GROK_SEARCH_AI_PROVIDER", value));
+            }
+            let err = match SearchService::new(Config::from_env_map(env)) {
+                Ok(_) => panic!("deepseek without a TokenHub key must fail"),
+                Err(err) => err,
+            };
+            assert!(err.to_string().contains("TOKENHUB_API_KEY"), "{err}");
+        }
+    }
+
+    #[test]
+    fn unselected_provider_credentials_are_unnecessary() {
+        // Grok needs no OpenAI-compatible or TokenHub settings.
+        SearchService::new(Config::from_env_map([
+            ("GROK_SEARCH_AI_PROVIDER", "grok"),
+            ("GROK_SEARCH_API_KEY", "xai-fake"),
+        ]))
+        .expect("grok selection builds from grok credentials alone");
+
+        // OpenAI-compatible needs no Grok or TokenHub settings.
+        SearchService::new(Config::from_env_map([
+            ("GROK_SEARCH_AI_PROVIDER", "openai_compatible"),
             ("OPENAI_COMPATIBLE_API_URL", "https://example.com/v1"),
             ("OPENAI_COMPATIBLE_API_KEY", "sk-fake"),
-            ("OPENAI_COMPATIBLE_MODEL", "gpt-4o-mini"),
-            ("GROK_SEARCH_MODEL", "grok-4-1-fast-reasoning"),
-        ]);
-        assert_eq!(config.transport, Transport::ChatCompletions);
-        assert_eq!(resolve_default_model(&config), "gpt-4o-mini");
+        ]))
+        .expect("openai_compatible selection builds from compat credentials alone");
     }
 
     #[test]
-    fn default_model_falls_back_to_grok_model_when_compat_model_missing() {
-        let config = Config::from_env_map([
-            ("OPENAI_COMPATIBLE_API_URL", "https://example.com/v1"),
-            ("OPENAI_COMPATIBLE_API_KEY", "sk-fake"),
-            ("GROK_SEARCH_MODEL", "grok-4-1-fast-reasoning"),
-        ]);
-        assert_eq!(config.transport, Transport::ChatCompletions);
-        assert_eq!(resolve_default_model(&config), "grok-4-1-fast-reasoning");
+    fn invalid_selector_fails_service_construction_with_a_direct_error() {
+        let err = match SearchService::new(Config::from_env_map([(
+            "GROK_SEARCH_AI_PROVIDER",
+            "deep-seek",
+        )])) {
+            Ok(_) => panic!("an invalid selector must fail closed"),
+            Err(err) => err,
+        };
+        assert!(
+            matches!(err, GrokSearchError::InvalidConfig(_)),
+            "expected a configuration error, got {err}"
+        );
+        let message = err.to_string();
+        assert!(message.contains("GROK_SEARCH_AI_PROVIDER"), "{message}");
+        assert!(
+            message.contains("\"deepseek\", \"grok\", or \"openai_compatible\""),
+            "{message}"
+        );
+        assert!(message.contains("deep-seek"), "{message}");
     }
 
     #[test]
-    fn default_model_uses_grok_model_on_responses_transport() {
-        let config = Config::from_env_map([
+    fn default_model_follows_the_selected_provider() {
+        // Grok speaks grok_model even when a compat model is configured.
+        let grok = Config::from_env_map([
+            ("GROK_SEARCH_AI_PROVIDER", "grok"),
             ("GROK_SEARCH_API_KEY", "xai-fake"),
             ("GROK_SEARCH_MODEL", "grok-4-1-fast-reasoning"),
             ("OPENAI_COMPATIBLE_MODEL", "gpt-4o-mini"),
         ]);
-        assert_eq!(config.transport, Transport::Responses);
-        assert_eq!(resolve_default_model(&config), "grok-4-1-fast-reasoning");
+        assert_eq!(resolve_default_model(&grok), "grok-4-1-fast-reasoning");
+
+        // The chat-completions gateway speaks OPENAI_COMPATIBLE_MODEL,
+        // falling back to grok_model when unset.
+        let compat = Config::from_env_map([
+            ("GROK_SEARCH_AI_PROVIDER", "openai_compatible"),
+            ("OPENAI_COMPATIBLE_API_URL", "https://example.com/v1"),
+            ("OPENAI_COMPATIBLE_API_KEY", "sk-fake"),
+            ("OPENAI_COMPATIBLE_MODEL", "gpt-4o-mini"),
+            ("GROK_SEARCH_MODEL", "grok-4-1-fast-reasoning"),
+        ]);
+        assert_eq!(resolve_default_model(&compat), "gpt-4o-mini");
+
+        let compat_unset = Config::from_env_map([
+            ("GROK_SEARCH_AI_PROVIDER", "openai_compatible"),
+            ("OPENAI_COMPATIBLE_API_URL", "https://example.com/v1"),
+            ("OPENAI_COMPATIBLE_API_KEY", "sk-fake"),
+            ("GROK_SEARCH_MODEL", "grok-4-1-fast-reasoning"),
+        ]);
+        assert_eq!(
+            resolve_default_model(&compat_unset),
+            "grok-4-1-fast-reasoning"
+        );
+
+        // DeepSeek speaks tokenhub_model and never inherits a Grok-only ID:
+        // retained Grok configuration must never leak into DeepSeek requests.
+        let deepseek = Config::from_env_map([
+            ("GROK_SEARCH_AI_PROVIDER", "deepseek"),
+            ("TOKENHUB_API_KEY", "th-fake"),
+            ("GROK_SEARCH_MODEL", "grok-4-1-fast-reasoning"),
+            ("TOKENHUB_MODEL", "deepseek/deepseek-chat"),
+        ]);
+        assert_eq!(resolve_default_model(&deepseek), "deepseek/deepseek-chat");
+
+        let deepseek_default = Config::from_env_map(Vec::<(String, String)>::new());
+        assert_eq!(
+            resolve_default_model(&deepseek_default),
+            "deepseek/deepseek-flash"
+        );
     }
 
     #[tokio::test]
-    async fn doctor_reports_openai_compatible_transport_fields() {
+    async fn doctor_reports_openai_compatible_fields() {
         // Regression: doctor() used to hardcode "grok_responses" / grok_model /
-        // grok_api_url, masking what the service actually dispatches to on the
-        // chat-completions transport. Now it must reflect compat config.
+        // grok_api_url, masking what the service actually dispatches to under
+        // an OpenAI-compatible selection. Now it must reflect compat config.
         let config = Config::from_env_map([
+            ("GROK_SEARCH_AI_PROVIDER", "openai_compatible"),
             ("OPENAI_COMPATIBLE_API_URL", "https://compat.example/v1"),
             ("OPENAI_COMPATIBLE_API_KEY", "sk-fake"),
             ("OPENAI_COMPATIBLE_MODEL", "gpt-4o-mini"),
             ("GROK_SEARCH_MODEL", "grok-4-1-fast-reasoning"),
-            // X-search is silently ignored on this transport — doctor must
-            // report the effective behavior (false), not the raw env flag.
+            // X-search has no equivalent on this transport — silently ignored
+            // and not described: only the Grok selection that uses the knob
+            // reports it.
             ("GROK_SEARCH_X_SEARCH", "true"),
         ]);
-        assert_eq!(config.transport, Transport::ChatCompletions);
+        assert_eq!(config.ai_provider, AiProviderKind::OpenAiCompatible);
 
         // Hand-build the service with fake AI to avoid any real HTTP from
-        // probe_grok during doctor().
+        // probe_ai during doctor().
         let svc = SearchService {
             default_model: resolve_default_model(&config),
             config,
@@ -3214,18 +3573,24 @@ mod transport_dispatch_tests {
         let report = svc.doctor().await;
         assert_eq!(report["provider"], "openai_compatible");
         assert_eq!(report["transport"], "openai_compatible");
-        assert_eq!(report["grok"]["api_url"], "https://compat.example/v1");
-        assert_eq!(report["grok"]["model"], "gpt-4o-mini");
-        assert_eq!(report["grok"]["x_search_enabled"], false);
+        assert_eq!(report["ai"]["api_url"], "https://compat.example/v1");
+        assert_eq!(report["ai"]["model"], "gpt-4o-mini");
+        // The compat gateway honors the web-search tool switch and the
+        // conversation header; X-search has no equivalent there.
+        assert_eq!(report["ai"]["web_search_enabled"], true);
+        assert_eq!(report["ai"]["session_id_configured"], false);
+        assert!(report["ai"].get("x_search_enabled").is_none(), "{report}");
+        assert!(report["ai"].get("auth_mode").is_none(), "{report}");
     }
 
     #[tokio::test]
-    async fn doctor_still_reports_grok_responses_on_responses_transport() {
+    async fn doctor_reports_grok_responses_fields_under_grok_selection() {
         let config = Config::from_env_map([
+            ("GROK_SEARCH_AI_PROVIDER", "grok"),
             ("GROK_SEARCH_API_KEY", "xai-fake"),
             ("GROK_SEARCH_MODEL", "grok-4-1-fast-reasoning"),
         ]);
-        assert_eq!(config.transport, Transport::Responses);
+        assert_eq!(config.ai_provider, AiProviderKind::Grok);
 
         let svc = SearchService {
             default_model: resolve_default_model(&config),
@@ -3239,16 +3604,25 @@ mod transport_dispatch_tests {
 
         let report = svc.doctor().await;
         assert_eq!(report["provider"], "grok_responses");
-        assert_eq!(report["grok"]["model"], "grok-4-1-fast-reasoning");
+        assert_eq!(report["ai"]["model"], "grok-4-1-fast-reasoning");
+        // Grok-only knobs are described under the Grok selection that uses them.
+        assert_eq!(report["ai"]["auth_mode"], "api_key");
+        assert_eq!(report["ai"]["web_search_enabled"], true);
+        assert_eq!(report["ai"]["x_search_enabled"], false);
     }
 
     #[tokio::test]
-    async fn doctor_reports_github_token_status() {
-        // With GITHUB_TOKEN set -> "set", and the raw value never leaks.
+    async fn doctor_labels_a_deepseek_selection_truthfully() {
+        // A DeepSeek deployment must never present a Grok identity — endpoint
+        // and model come from the TokenHub settings even while Grok
+        // credentials and model sit configured.
         let config = Config::from_env_map([
-            ("GROK_SEARCH_API_KEY", "xai-fake"),
-            ("GITHUB_TOKEN", "ghp_test"),
+            ("TOKENHUB_API_KEY", "th-fake"),
+            ("GROK_SEARCH_API_KEY", "xai-also-set"),
+            ("GROK_SEARCH_MODEL", "grok-4-1-fast-reasoning"),
         ]);
+        assert_eq!(config.ai_provider, AiProviderKind::Deepseek);
+
         let svc = SearchService {
             default_model: resolve_default_model(&config),
             config,
@@ -3258,6 +3632,37 @@ mod transport_dispatch_tests {
             http_client: crate::providers::http::build_client(std::time::Duration::from_secs(30)),
             source_router: Arc::new(crate::sources::SourceRouter::default()),
         };
+
+        let report = svc.doctor().await;
+        assert_eq!(report["provider"], "deepseek_oem");
+        assert_eq!(report["transport"], "deepseek_oem");
+        assert_eq!(report["ai"]["api_url"], "https://tokenhub.tencentmaas.com");
+        assert_eq!(report["ai"]["model"], "deepseek/deepseek-flash");
+        // Grok-only knobs stay undescribed under DeepSeek even while Grok
+        // credentials and settings sit configured.
+        for grok_only in [
+            "auth_mode",
+            "auth_file",
+            "web_search_enabled",
+            "x_search_enabled",
+            "session_id_configured",
+        ] {
+            assert!(
+                report["ai"].get(grok_only).is_none(),
+                "`{grok_only}` must not be described under deepseek: {report}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn doctor_reports_github_token_status() {
+        // With GITHUB_TOKEN set -> "set", and the raw value never leaks.
+        let config = Config::from_env_map([
+            ("GROK_SEARCH_AI_PROVIDER", "grok"),
+            ("GROK_SEARCH_API_KEY", "xai-fake"),
+            ("GITHUB_TOKEN", "ghp_test"),
+        ]);
+        let svc = service_for_config(config);
         let report = svc.doctor().await;
         assert_eq!(report["github_token"], "set");
         // No-leak: the full report must not contain the token value anywhere.
@@ -3267,16 +3672,11 @@ mod transport_dispatch_tests {
         );
 
         // Without GITHUB_TOKEN -> "unset".
-        let config_unset = Config::from_env_map([("GROK_SEARCH_API_KEY", "xai-fake")]);
-        let svc_unset = SearchService {
-            default_model: resolve_default_model(&config_unset),
-            config: config_unset,
-            ai: Arc::new(FakeAiProvider),
-            source_slots: Arc::new(Vec::new()),
-            cache: Arc::new(Mutex::new(SourceCache::new(16))),
-            http_client: crate::providers::http::build_client(std::time::Duration::from_secs(30)),
-            source_router: Arc::new(crate::sources::SourceRouter::default()),
-        };
+        let config_unset = Config::from_env_map([
+            ("GROK_SEARCH_AI_PROVIDER", "grok"),
+            ("GROK_SEARCH_API_KEY", "xai-fake"),
+        ]);
+        let svc_unset = service_for_config(config_unset);
         let report_unset = svc_unset.doctor().await;
         assert_eq!(report_unset["github_token"], "unset");
     }
@@ -3299,7 +3699,10 @@ mod transport_dispatch_tests {
         // The whole point: a typo used to void the entire file with nothing to
         // show for it but a stderr line the client swallowed, leaving the
         // operator to conclude their key "wasn't configured" (issue #35).
-        let mut config = Config::from_env_map([("GROK_SEARCH_API_KEY", "xai-fake")]);
+        let mut config = Config::from_env_map([
+            ("GROK_SEARCH_AI_PROVIDER", "grok"),
+            ("GROK_SEARCH_API_KEY", "xai-fake"),
+        ]);
         config.config_file_path = Some(std::path::PathBuf::from("/tmp/does-not-matter.toml"));
         config.config_file_state = crate::config::ConfigFileState::Rejected(
             "unknown configuration field at line 2, column 1".to_string(),
@@ -3350,10 +3753,12 @@ mod transport_dispatch_tests {
     #[tokio::test]
     async fn doctor_distinguishes_an_absent_config_file_from_a_rejected_one() {
         // Running on environment variables alone is normal, not a failure.
-        let report =
-            service_for_config(Config::from_env_map([("GROK_SEARCH_API_KEY", "xai-fake")]))
-                .doctor()
-                .await;
+        let report = service_for_config(Config::from_env_map([
+            ("GROK_SEARCH_AI_PROVIDER", "grok"),
+            ("GROK_SEARCH_API_KEY", "xai-fake"),
+        ]))
+        .doctor()
+        .await;
 
         assert_eq!(report["config_file"]["state"], "absent");
         assert!(
@@ -3367,6 +3772,7 @@ mod transport_dispatch_tests {
         // A report that echoes config the providers do not use would send the
         // operator to debug a URL nothing ever contacts.
         let config = Config::from_env_map([
+            ("GROK_SEARCH_AI_PROVIDER", "grok"),
             ("GROK_SEARCH_API_KEY", "xai-fake"),
             ("GROK_SEARCH_URL", "https://gateway.example"),
             ("EXA_API_URL", "https://exa.example"),
@@ -3378,7 +3784,7 @@ mod transport_dispatch_tests {
 
         let report = service_for_config(config).doctor().await;
 
-        assert_eq!(report["grok"]["api_url"], expected_grok);
+        assert_eq!(report["ai"]["api_url"], expected_grok);
         assert_eq!(report["exa"]["api_url"], expected_exa);
         assert_eq!(report["tavily"]["api_url"], expected_tavily);
     }
@@ -4225,18 +4631,22 @@ mod request_scope_tests {
     use super::*;
 
     /// A long-lived template service, as the HTTP transport would hold one.
+    /// Selects grok explicitly: the template tests exercise grok credentials.
     fn template() -> SearchService {
-        SearchService::new(Config::from_env_map([(
-            "GROK_SEARCH_API_KEY",
-            "xai-template",
-        )]))
+        SearchService::new(Config::from_env_map([
+            ("GROK_SEARCH_AI_PROVIDER", "grok"),
+            ("GROK_SEARCH_API_KEY", "xai-template"),
+        ]))
         .expect("template service builds")
     }
 
     #[test]
     fn with_config_rejects_oauth() {
         let svc = template();
-        let cfg = Config::from_env_map([("GROK_SEARCH_AUTH_MODE", "oauth")]);
+        let cfg = Config::from_env_map([
+            ("GROK_SEARCH_AI_PROVIDER", "grok"),
+            ("GROK_SEARCH_AUTH_MODE", "oauth"),
+        ]);
         assert!(
             svc.with_config(cfg).is_err(),
             "OAuth must be rejected on the per-request (HTTP) path"
@@ -4244,11 +4654,17 @@ mod request_scope_tests {
     }
 
     #[test]
-    fn with_config_fails_closed_without_grok_key() {
+    fn with_config_fails_closed_without_selected_provider_key() {
         let svc = template();
-        // No grok key and no OpenAI-compatible gateway -> Responses transport ->
-        // construction fails rather than silently reusing the template's key.
+        // Default deepseek selection without a TokenHub key fails closed.
         let cfg = Config::from_env_map(Vec::<(String, String)>::new());
+        assert!(
+            svc.with_config(cfg).is_err(),
+            "missing required key must fail closed, never fall back to the server key"
+        );
+        // Explicit grok selection without a grok key fails closed too, rather
+        // than silently reusing the template's key.
+        let cfg = Config::from_env_map([("GROK_SEARCH_AI_PROVIDER", "grok")]);
         assert!(
             svc.with_config(cfg).is_err(),
             "missing required key must fail closed, never fall back to the server key"
@@ -4259,6 +4675,7 @@ mod request_scope_tests {
     fn with_config_accepts_per_request_key() {
         let svc = template();
         let cfg = Config::from_env_map([
+            ("GROK_SEARCH_AI_PROVIDER", "grok"),
             ("GROK_SEARCH_API_KEY", "xai-caller"),
             ("TAVILY_API_KEY", "tvly-caller"),
         ]);
@@ -4276,10 +4693,10 @@ mod request_scope_tests {
         // Same-key request-scoped service shares cached sessions, so
         // get_sources continuation survives across requests.
         let same = svc
-            .with_config(Config::from_env_map([(
-                "GROK_SEARCH_API_KEY",
-                "xai-template",
-            )]))
+            .with_config(Config::from_env_map([
+                ("GROK_SEARCH_AI_PROVIDER", "grok"),
+                ("GROK_SEARCH_API_KEY", "xai-template"),
+            ]))
             .expect("same-tenant scoped service");
         // Seed under the tenant-namespaced key, as web_search would.
         same.cache.lock().await.set(
@@ -4293,7 +4710,10 @@ mod request_scope_tests {
 
         // A different caller key must NOT read that session.
         let other = svc
-            .with_config(Config::from_env_map([("GROK_SEARCH_API_KEY", "xai-other")]))
+            .with_config(Config::from_env_map([
+                ("GROK_SEARCH_AI_PROVIDER", "grok"),
+                ("GROK_SEARCH_API_KEY", "xai-other"),
+            ]))
             .expect("other-tenant scoped service");
         assert!(
             other.get_sources(session, 0, None).await.is_err(),
@@ -4306,6 +4726,7 @@ mod request_scope_tests {
         let svc = template();
         let config = |session: &str| {
             Config::from_env_map([
+                ("GROK_SEARCH_AI_PROVIDER", "grok"),
                 ("GROK_SEARCH_API_KEY", "same-key"),
                 ("GROK_SEARCH_SESSION_ID", session),
             ])
@@ -4327,10 +4748,12 @@ mod request_scope_tests {
         // namespace: with arbitrary public gateways, independent gateways can
         // issue/accept identical key strings for different callers.
         let on_xai = Config::from_env_map([
+            ("GROK_SEARCH_AI_PROVIDER", "grok"),
             ("GROK_SEARCH_API_KEY", "same-key"),
             ("GROK_SEARCH_URL", "https://api.x.ai"),
         ]);
         let on_other = Config::from_env_map([
+            ("GROK_SEARCH_AI_PROVIDER", "grok"),
             ("GROK_SEARCH_API_KEY", "same-key"),
             ("GROK_SEARCH_URL", "https://gateway.example"),
         ]);
@@ -4341,9 +4764,157 @@ mod request_scope_tests {
         );
         // Same key + same gateway stays stable (continuation still works).
         let again = Config::from_env_map([
+            ("GROK_SEARCH_AI_PROVIDER", "grok"),
             ("GROK_SEARCH_API_KEY", "same-key"),
             ("GROK_SEARCH_URL", "https://api.x.ai"),
         ]);
         assert_eq!(tenant_tag(&on_xai), tenant_tag(&again));
+    }
+
+    #[test]
+    fn tenant_tag_partitions_by_selected_provider_identity() {
+        // The selected provider identity is part of the namespace: the same
+        // credential string on the same endpoint must not let one provider's
+        // tenants read another provider's cached sessions.
+        let deepseek = Config::from_env_map([
+            ("GROK_SEARCH_AI_PROVIDER", "deepseek"),
+            ("TOKENHUB_API_KEY", "same-key"),
+            ("TOKENHUB_API_URL", "https://relay.example"),
+        ]);
+        let compat = Config::from_env_map([
+            ("GROK_SEARCH_AI_PROVIDER", "openai_compatible"),
+            ("OPENAI_COMPATIBLE_API_KEY", "same-key"),
+            ("OPENAI_COMPATIBLE_API_URL", "https://relay.example/v1"),
+        ]);
+        assert_ne!(
+            tenant_tag(&deepseek),
+            tenant_tag(&compat),
+            "selected provider identity must partition the namespace"
+        );
+    }
+
+    #[test]
+    fn tenant_tag_ignores_unselected_credentials() {
+        // Only the SELECTED provider's credential and endpoint partition the
+        // cache. Unselected credentials must not: adding a Grok key must not
+        // reshuffle a DeepSeek tenant's namespace (and vice versa).
+        let deepseek = Config::from_env_map([
+            ("GROK_SEARCH_AI_PROVIDER", "deepseek"),
+            ("TOKENHUB_API_KEY", "th-key"),
+        ]);
+        let deepseek_with_grok = Config::from_env_map([
+            ("GROK_SEARCH_AI_PROVIDER", "deepseek"),
+            ("TOKENHUB_API_KEY", "th-key"),
+            ("GROK_SEARCH_API_KEY", "xai-unselected"),
+        ]);
+        assert_eq!(
+            tenant_tag(&deepseek),
+            tenant_tag(&deepseek_with_grok),
+            "an unselected Grok key must not affect the DeepSeek partition"
+        );
+
+        let compat = Config::from_env_map([
+            ("GROK_SEARCH_AI_PROVIDER", "openai_compatible"),
+            ("OPENAI_COMPATIBLE_API_URL", "https://compat.example/v1"),
+            ("OPENAI_COMPATIBLE_API_KEY", "sk-key"),
+        ]);
+        let compat_with_grok = Config::from_env_map([
+            ("GROK_SEARCH_AI_PROVIDER", "openai_compatible"),
+            ("OPENAI_COMPATIBLE_API_URL", "https://compat.example/v1"),
+            ("OPENAI_COMPATIBLE_API_KEY", "sk-key"),
+            ("GROK_SEARCH_API_KEY", "xai-unselected"),
+        ]);
+        assert_eq!(
+            tenant_tag(&compat),
+            tenant_tag(&compat_with_grok),
+            "an unselected Grok key must not affect the compat partition"
+        );
+
+        let grok = Config::from_env_map([
+            ("GROK_SEARCH_AI_PROVIDER", "grok"),
+            ("GROK_SEARCH_API_KEY", "xai-key"),
+        ]);
+        let grok_with_tokenhub = Config::from_env_map([
+            ("GROK_SEARCH_AI_PROVIDER", "grok"),
+            ("GROK_SEARCH_API_KEY", "xai-key"),
+            ("TOKENHUB_API_KEY", "th-unselected"),
+        ]);
+        assert_eq!(
+            tenant_tag(&grok),
+            tenant_tag(&grok_with_tokenhub),
+            "an unselected TokenHub key must not affect the Grok partition"
+        );
+    }
+
+    #[test]
+    fn tenant_tag_partitions_by_selected_provider_endpoint_and_key() {
+        // The selected provider's effective endpoint AND credential partition:
+        // different TokenHub keys or endpoints never share a namespace, and
+        // the same pair stays stable so get_sources continuation works.
+        let a = Config::from_env_map([
+            ("GROK_SEARCH_AI_PROVIDER", "deepseek"),
+            ("TOKENHUB_API_KEY", "th-first"),
+            ("TOKENHUB_API_URL", "https://tokenhub-a.example"),
+        ]);
+        let b = Config::from_env_map([
+            ("GROK_SEARCH_AI_PROVIDER", "deepseek"),
+            ("TOKENHUB_API_KEY", "th-second"),
+            ("TOKENHUB_API_URL", "https://tokenhub-a.example"),
+        ]);
+        let c = Config::from_env_map([
+            ("GROK_SEARCH_AI_PROVIDER", "deepseek"),
+            ("TOKENHUB_API_KEY", "th-first"),
+            ("TOKENHUB_API_URL", "https://tokenhub-b.example"),
+        ]);
+        let again = Config::from_env_map([
+            ("GROK_SEARCH_AI_PROVIDER", "deepseek"),
+            ("TOKENHUB_API_KEY", "th-first"),
+            ("TOKENHUB_API_URL", "https://tokenhub-a.example"),
+        ]);
+        assert_ne!(tenant_tag(&a), tenant_tag(&b), "key must partition");
+        assert_ne!(tenant_tag(&a), tenant_tag(&c), "endpoint must partition");
+        assert_eq!(
+            tenant_tag(&a),
+            tenant_tag(&again),
+            "same key + endpoint stays stable"
+        );
+    }
+
+    #[test]
+    fn tenant_tag_ignores_grok_session_ids_under_deepseek_selection() {
+        // Grok conversation IDs are inert under DeepSeek selection (the
+        // provider never forwards them), so they must not reshuffle the
+        // DeepSeek tenant namespace either.
+        let plain = Config::from_env_map([
+            ("GROK_SEARCH_AI_PROVIDER", "deepseek"),
+            ("TOKENHUB_API_KEY", "th-key"),
+        ]);
+        let with_session = Config::from_env_map([
+            ("GROK_SEARCH_AI_PROVIDER", "deepseek"),
+            ("TOKENHUB_API_KEY", "th-key"),
+            ("GROK_SEARCH_SESSION_ID", "some-conversation"),
+        ]);
+        assert_eq!(
+            tenant_tag(&plain),
+            tenant_tag(&with_session),
+            "a Grok session ID must not affect the DeepSeek partition"
+        );
+        // ... while under Grok selection the conversation ID still partitions
+        // (it is an effective credential of the selected provider).
+        let grok_a = Config::from_env_map([
+            ("GROK_SEARCH_AI_PROVIDER", "grok"),
+            ("GROK_SEARCH_API_KEY", "xai-key"),
+            ("GROK_SEARCH_SESSION_ID", "one"),
+        ]);
+        let grok_b = Config::from_env_map([
+            ("GROK_SEARCH_AI_PROVIDER", "grok"),
+            ("GROK_SEARCH_API_KEY", "xai-key"),
+            ("GROK_SEARCH_SESSION_ID", "two"),
+        ]);
+        assert_ne!(
+            tenant_tag(&grok_a),
+            tenant_tag(&grok_b),
+            "a Grok conversation ID must still partition Grok tenants"
+        );
     }
 }

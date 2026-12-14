@@ -4,6 +4,8 @@ use thiserror::Error;
 pub enum GrokSearchError {
     #[error("missing required config: {0}")]
     MissingConfig(&'static str),
+    #[error("invalid configuration: {0}")]
+    InvalidConfig(String),
     #[error("invalid params: {0}")]
     InvalidParams(String),
     #[error("not found: {0}")]
@@ -12,6 +14,8 @@ pub enum GrokSearchError {
     Timeout(String),
     #[error("provider error: {0}")]
     Provider(String),
+    #[error("authentication error: {0}")]
+    Auth(String),
     #[error("oauth error: {0}")]
     OAuth(String),
     #[error("gateway requires client-side search tool execution ({0}); this transport supports server-side search only")]
@@ -34,10 +38,11 @@ impl GrokSearchError {
             GrokSearchError::Timeout(_) => -32002,
             // -32001 (server-defined) upstream / provider failure
             GrokSearchError::Provider(_) | GrokSearchError::ClientSearchToolRequired(_) => -32001,
-            // -32005 (server-defined) OAuth setup / refresh failure
-            GrokSearchError::OAuth(_) => -32005,
-            // -32003 (server-defined) missing config
-            GrokSearchError::MissingConfig(_) => -32003,
+            // -32005 (server-defined) OAuth setup / refresh failure, and
+            // provider authentication failures (e.g. an invalid API key)
+            GrokSearchError::OAuth(_) | GrokSearchError::Auth(_) => -32005,
+            // -32003 (server-defined) configuration error (missing or invalid)
+            GrokSearchError::MissingConfig(_) | GrokSearchError::InvalidConfig(_) => -32003,
         }
     }
 }

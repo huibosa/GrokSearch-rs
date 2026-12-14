@@ -1,0 +1,19 @@
+{
+  "id": "msg_sanitized_nosearch",
+  "type": "message",
+  "role": "assistant",
+  "model": "deepseek/deepseek-flash",
+  "content": [
+    {
+      "type": "thinking",
+      "thinking": "<redacted-opaque>",
+      "signature": "<redacted-opaque>"
+    },
+    {
+      "type": "text",
+      "text": "Tokio provides `tokio::time::timeout_at`, which bounds a future with a deadline. This is standard library knowledge; no web search was needed for it."
+    }
+  ],
+  "stop_reason": "end_turn",
+  "usage": { "input_tokens": 1024, "output_tokens": 48 }
+}

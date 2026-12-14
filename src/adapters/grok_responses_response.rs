@@ -1,5 +1,6 @@
 use crate::adapters::sources::{dedupe_sources, extract_inline_bracket_citations, rank_used_first};
 use crate::error::{GrokSearchError, Result};
+use crate::model::search::SearchEvidence;
 use crate::model::search::SearchResponse;
 use crate::model::source::Source;
 use serde_json::Value;
@@ -9,6 +10,7 @@ pub fn parse_grok_responses(raw: &Value) -> Result<SearchResponse> {
     let mut sources = Vec::new();
     let mut cited = Vec::new();
     let mut opened = Vec::new();
+    let mut searched = false;
 
     if let Some(output_text) = raw.get("output_text").and_then(Value::as_str) {
         push_nonempty(&mut text_parts, output_text);
@@ -16,6 +18,9 @@ pub fn parse_grok_responses(raw: &Value) -> Result<SearchResponse> {
 
     if let Some(output) = raw.get("output").and_then(Value::as_array) {
         for item in output {
+            if item.get("type").and_then(Value::as_str) == Some("web_search_call") {
+                searched = true;
+            }
             collect_output_item(item, &mut text_parts, &mut sources, &mut cited, &mut opened);
         }
     }
@@ -50,7 +55,23 @@ pub fn parse_grok_responses(raw: &Value) -> Result<SearchResponse> {
         ));
     }
 
-    Ok(SearchResponse { content, sources })
+    // Evidence is truthful but consultative: the Grok verification rules are
+    // unchanged by spec #2, and the service-side gate ignores these fields
+    // outside DeepSeek selection.
+    Ok(SearchResponse {
+        content,
+        sources,
+        evidence: SearchEvidence {
+            searched,
+            search_failed: false,
+            // Same completion convention the adapter itself applies to
+            // `open_page` actions: absent status means completed.
+            end_turn: matches!(
+                raw.get("status").and_then(Value::as_str),
+                None | Some("completed")
+            ),
+        },
+    })
 }
 
 fn collect_output_item(
