@@ -405,10 +405,12 @@ pub struct SearchService {
     ai: Arc<dyn AiProvider>,
     /// Model name written into every `SearchRequest` produced by the service.
     /// Resolved once from `config` at construction so each transport gets the
-    /// model it actually understands: `grok_model` for Responses, and
-    /// `openai_compatible_model` (falling back to `grok_model`) for the
-    /// chat-completions transport. Per-call overrides via `WebSearchInput.model`
-    /// still win.
+    /// model it actually understands: `tokenhub_model` for DeepSeek Messages,
+    /// `grok_model` for Responses, and `openai_compatible_model` (falling
+    /// back to `grok_model`) for the chat-completions transport. Per-call
+    /// overrides via `WebSearchInput.model` still win on Grok and
+    /// OpenAI-compatible selection; the DeepSeek provider always sends its
+    /// own `tokenhub_model`.
     default_model: String,
     /// Ordered source-provider chain (first usable answer wins), with
     /// `Missing` placeholders so diagnostics can name absent providers.
@@ -3549,14 +3551,15 @@ mod ai_provider_dispatch_tests {
             ("OPENAI_COMPATIBLE_API_KEY", "sk-fake"),
             ("OPENAI_COMPATIBLE_MODEL", "gpt-4o-mini"),
             ("GROK_SEARCH_MODEL", "grok-4-1-fast-reasoning"),
-            // X-search is silently ignored on this transport — doctor must
-            // report the effective behavior (false), not the raw env flag.
+            // X-search has no equivalent on this transport — silently ignored
+            // and not described: only the Grok selection that uses the knob
+            // reports it.
             ("GROK_SEARCH_X_SEARCH", "true"),
         ]);
         assert_eq!(config.ai_provider, AiProviderKind::OpenAiCompatible);
 
         // Hand-build the service with fake AI to avoid any real HTTP from
-        // probe_grok during doctor().
+        // probe_ai during doctor().
         let svc = SearchService {
             default_model: resolve_default_model(&config),
             config,

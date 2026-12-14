@@ -7,8 +7,10 @@ pub struct SearchRequest {
     pub system: Option<String>,
     pub messages: Vec<SearchMessage>,
     pub tools: Vec<SearchTool>,
-    /// Optional reasoning effort for Grok / OpenAI-compatible gateways.
-    /// Responses: `reasoning.effort`. Chat Completions: top-level `reasoning_effort`.
+    /// Optional reasoning effort for the selected AI Search Provider's
+    /// transport. Grok Responses: `reasoning.effort`. OpenAI-compatible Chat
+    /// Completions: top-level `reasoning_effort`. DeepSeek Messages:
+    /// `output_config.effort`.
     /// Values: `low` | `medium` | `high` | `xhigh`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_effort: Option<String>,
