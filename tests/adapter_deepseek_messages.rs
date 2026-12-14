@@ -537,3 +537,161 @@ fn numeric_fragment_before_a_nonnumeric_one_is_kept() {
     let resp = parse_deepseek_messages(&raw).expect("normalized answer");
     assert_eq!(resp.sources[0].url, "https://example.com/base#1#section");
 }
+
+// ── Evidence labels: cited / opened / raw ─────────────────────────────────
+//
+// Provenance is derived, never invented: a retrieved result is `cited` only
+// when an answer URL matches it deterministically (exact match after
+// canonicalization), a successful page read is `opened`, and every other
+// search hit stays raw. What the answer rests on leads the list, exactly as
+// the Grok and OpenAI-compatible adapters rank it.
+
+#[test]
+fn answer_urls_label_matching_results_cited_and_rank_them_first() {
+    let raw = json!({
+        "id": "msg_cited", "type": "message", "role": "assistant",
+        "model": "deepseek/deepseek-flash",
+        "content": [
+            { "type": "server_tool_use", "id": "srvtoolu_1", "name": "web_search",
+              "input": { "query": "tokio deadline patterns" } },
+            { "type": "web_search_tool_result", "content": [
+                { "type": "web_search_result", "url": "https://example.com/base#1",
+                  "title": "Base", "snippet": "Base page." },
+                { "type": "web_search_result", "url": "https://example.com/other#2",
+                  "title": "Other", "snippet": "Other page." },
+                { "type": "web_search_result", "url": "https://example.com/third",
+                  "title": "Third", "snippet": "Third page." }
+            ]},
+            { "type": "text", "text": "See https://example.com/other#2 for details, \
+                and the base is https://example.com/base." }
+        ],
+        "stop_reason": "end_turn"
+    });
+    let resp = parse_deepseek_messages(&raw).expect("normalized answer");
+    // Cited (in answer order) lead; the un-cited hit stays raw and unlabelled.
+    let evidence: Vec<_> = resp
+        .sources
+        .iter()
+        .map(|s| s.evidence.as_deref())
+        .collect();
+    assert_eq!(evidence, vec![Some("cited"), Some("cited"), None]);
+    // Answer-text order decides cited ranking: other#2 appears first.
+    assert_eq!(resp.sources[0].url, "https://example.com/other");
+    assert_eq!(resp.sources[1].url, "https://example.com/base");
+    assert_eq!(resp.sources[2].url, "https://example.com/third");
+}
+
+// An answer URL that matches no retrieved result invents nothing: it is not
+// added as a source and labels nothing.
+#[test]
+fn answer_urls_that_match_no_result_are_ignored() {
+    let raw = json!({
+        "id": "msg_unmatched", "type": "message", "role": "assistant",
+        "model": "deepseek/deepseek-flash",
+        "content": [
+            { "type": "server_tool_use", "id": "srvtoolu_1", "name": "web_search",
+              "input": { "query": "tokio deadline patterns" } },
+            { "type": "web_search_tool_result", "content": [
+                { "type": "web_search_result", "url": "https://example.com/base#1",
+                  "title": "Base", "snippet": "Base page." }
+            ]},
+            { "type": "text",
+              "text": "Unrelated link: https://unrelated.example/post — base docs elsewhere." }
+        ],
+        "stop_reason": "end_turn"
+    });
+    let resp = parse_deepseek_messages(&raw).expect("normalized answer");
+    assert_eq!(resp.sources.len(), 1);
+    assert_eq!(resp.sources[0].url, "https://example.com/base");
+    assert_eq!(resp.sources[0].evidence, None);
+}
+
+// A successful page read is labelled `opened` and ranked after the cited
+// results; a failed page open contributes nothing.
+#[test]
+fn successful_page_reads_are_labelled_opened_and_failed_opens_contribute_nothing() {
+    let raw = json!({
+        "id": "msg_opened", "type": "message", "role": "assistant",
+        "model": "deepseek/deepseek-flash",
+        "content": [
+            { "type": "server_tool_use", "id": "srvtoolu_1", "name": "web_search",
+              "input": { "query": "tokio deadline patterns" } },
+            { "type": "server_tool_use", "id": "srvtoolu_2", "name": "open_page",
+              "input": { "url": "https://example.com/base" } },
+            { "type": "web_search_tool_result", "content": [
+                { "type": "web_search_result", "url": "https://example.com/base#1",
+                  "title": "Base", "snippet": "Base page." },
+                { "type": "web_search_result", "url": "https://example.com/other#2",
+                  "title": "Other", "snippet": "Other page." }
+            ]},
+            { "type": "web_fetch_tool_result", "content": [
+                { "type": "web_fetch_result", "url": "https://example.com/base",
+                  "content": { "type": "document",
+                    "source": { "type": "text", "media_type": "text/plain", "data": "" },
+                    "title": "Base" },
+                  "published_at": null }
+            ]},
+            { "type": "web_fetch_tool_result", "content": [
+                { "type": "web_fetch_tool_result_error", "error_code": "unavailable" }
+            ]},
+            { "type": "text", "text": "The docs at https://example.com/base cover it." }
+        ],
+        "stop_reason": "end_turn"
+    });
+    let resp = parse_deepseek_messages(&raw).expect("normalized answer");
+    // The answer cites the base page; the same page was also opened
+    // successfully — `cited` (what the answer rests on) outranks `opened`,
+    // and the failed open contributes no source or label.
+    let evidence: Vec<_> = resp
+        .sources
+        .iter()
+        .map(|s| (s.url.as_str(), s.evidence.as_deref()))
+        .collect();
+    assert_eq!(
+        evidence,
+        vec![
+            ("https://example.com/base", Some("cited")),
+            ("https://example.com/other", None),
+        ]
+    );
+}
+
+// A page the model opened but no search hit listed still counts as evidence
+// under its `opened` label, after any cited results.
+#[test]
+fn opened_page_missing_from_search_hits_is_added_as_opened_evidence() {
+    let raw = json!({
+        "id": "msg_open_added", "type": "message", "role": "assistant",
+        "model": "deepseek/deepseek-flash",
+        "content": [
+            { "type": "server_tool_use", "id": "srvtoolu_1", "name": "web_search",
+              "input": { "query": "tokio deadline patterns" } },
+            { "type": "web_search_tool_result", "content": [
+                { "type": "web_search_result", "url": "https://example.com/base#1",
+                  "title": "Base", "snippet": "Base page." }
+            ]},
+            { "type": "web_fetch_tool_result", "content": [
+                { "type": "web_fetch_result", "url": "https://example.com/opened-only#3",
+                  "content": { "type": "document",
+                    "source": { "type": "text", "media_type": "text/plain", "data": "" },
+                    "title": "Opened only" },
+                  "published_at": null }
+            ]},
+            { "type": "text", "text": "The docs at https://example.com/base cover it." }
+        ],
+        "stop_reason": "end_turn"
+    });
+    let resp = parse_deepseek_messages(&raw).expect("normalized answer");
+    let evidence: Vec<_> = resp
+        .sources
+        .iter()
+        .map(|s| (s.url.as_str(), s.evidence.as_deref()))
+        .collect();
+    assert_eq!(
+        evidence,
+        vec![
+            ("https://example.com/base", Some("cited")),
+            ("https://example.com/opened-only", Some("opened")),
+        ]
+    );
+}

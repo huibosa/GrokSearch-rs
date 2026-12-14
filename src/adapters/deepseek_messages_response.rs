@@ -1,4 +1,4 @@
-use crate::adapters::sources::dedupe_sources;
+use crate::adapters::sources::{dedupe_sources, rank_used_first};
 use crate::error::{GrokSearchError, Result};
 use crate::model::search::{SearchEvidence, SearchResponse};
 use crate::model::source::{is_junk_title, Source};
@@ -31,6 +31,7 @@ pub fn parse_deepseek_messages(raw: &Value) -> Result<SearchResponse> {
     }
     let mut text_parts: Vec<String> = Vec::new();
     let mut sources: Vec<Source> = Vec::new();
+    let mut opened: Vec<Source> = Vec::new();
     let mut searched = false;
     let mut saw_error_result = false;
     let mut saw_successful_result = false;
@@ -73,13 +74,31 @@ pub fn parse_deepseek_messages(raw: &Value) -> Result<SearchResponse> {
                         &mut saw_successful_result,
                     );
                 }
+                // A page read the model performed. Successful reads are
+                // evidence; failed ones (`web_fetch_tool_result_error`) are
+                // not — they contribute no source and no label.
+                Some("web_fetch_tool_result") => {
+                    collect_opened_pages(block.get("content"), &mut opened);
+                }
                 _ => {}
             }
         }
     }
 
     let content = text_parts.join("\n").trim().to_string();
+    sources.extend(opened.iter().cloned());
     dedupe_sources(&mut sources);
+    // Provenance is derived, never invented: a retrieved result is `cited`
+    // only when an answer URL matches it deterministically — the same
+    // canonical form on both sides. Other hits stay raw. What the answer
+    // rests on leads, then the opened pages, so the response budget's
+    // head-preservation keeps working.
+    let cited = extract_answer_urls(&content)
+        .into_iter()
+        .filter(|url| sources.iter().any(|source| source.url == *url))
+        .map(|url| Source::new(url, PROVIDER_LABEL))
+        .collect::<Vec<_>>();
+    rank_used_first(&mut sources, &cited, &opened);
 
     Ok(SearchResponse {
         content,
@@ -177,6 +196,76 @@ fn canonicalize_citation_url(url: &str) -> String {
         }
     }
     url
+}
+
+/// Collect successfully opened pages from a `web_fetch_tool_result` payload
+/// (array or lone object). Failed page opens (`web_fetch_tool_result_error`)
+/// read nothing, so they contribute no evidence.
+fn collect_opened_pages(value: Option<&Value>, opened: &mut Vec<Source>) {
+    let Some(value) = value else { return };
+    let items = match value {
+        Value::Array(items) => items.as_slice(),
+        Value::Object(_) => std::slice::from_ref(value),
+        _ => return,
+    };
+    for item in items {
+        if item.get("type").and_then(Value::as_str) != Some("web_fetch_result") {
+            continue;
+        }
+        let Some(url) = item.get("url").and_then(Value::as_str) else {
+            continue;
+        };
+        if !is_valid_web_url(url) {
+            continue;
+        }
+        opened.push(Source::new(
+            canonicalize_citation_url(url.trim()),
+            PROVIDER_LABEL,
+        ));
+    }
+}
+
+/// Extract the bare HTTP(S) URLs the answer text carries, canonicalized and
+/// in order of first appearance. DeepSeek's documented contract has no
+/// structured text citations, so these are what `cited` matching is derived
+/// from — deterministically, never by inventing claim-level citations.
+fn extract_answer_urls(content: &str) -> Vec<String> {
+    let mut urls: Vec<String> = Vec::new();
+    let mut offset = 0;
+    while offset < content.len() {
+        let rest = &content[offset..];
+        let http = rest.find("http://").map(|index| offset + index);
+        let https = rest.find("https://").map(|index| offset + index);
+        let start = match (http, https) {
+            (Some(a), Some(b)) => a.min(b),
+            (Some(a), None) | (None, Some(a)) => a,
+            (None, None) => break,
+        };
+        let mut end = start;
+        for (index, ch) in content[start..].char_indices() {
+            if ch.is_whitespace() || "|<>[](){}\"'".contains(ch) {
+                end = start + index;
+                break;
+            }
+            end = start + index + ch.len_utf8();
+        }
+        let mut url = &content[start..end];
+        while let Some(last) = url.chars().next_back() {
+            if ".,;:!?，。；".contains(last) {
+                url = &url[..url.len() - last.len_utf8()];
+            } else {
+                break;
+            }
+        }
+        if is_valid_web_url(url) {
+            let canonical = canonicalize_citation_url(url.trim());
+            if !urls.contains(&canonical) {
+                urls.push(canonical);
+            }
+        }
+        offset = end.max(start + "https://".len());
+    }
+    urls
 }
 
 /// Recognize a top-level provider error embedded in an HTTP-200 Messages
