@@ -78,7 +78,7 @@ async fn session_id_reaches_both_ai_transports_and_stays_stable() {
         let service = SearchService::new(config).unwrap();
         for _ in 0..2 {
             let report = service.doctor().await;
-            assert_eq!(report["grok"]["reachable"], true);
+            assert_eq!(report["ai"]["reachable"], true);
             assert!(!report.to_string().contains("conversation-test-123"));
         }
         for headers in server.join().unwrap() {
@@ -156,7 +156,7 @@ async fn missing_or_blank_session_id_does_not_send_a_header() {
         }
         let service = SearchService::new(Config::from_env_map(env)).unwrap();
         let report = service.doctor().await;
-        assert_eq!(report["grok"]["session_id_configured"], false);
+        assert_eq!(report["ai"]["session_id_configured"], false);
     }
     for headers in server.join().unwrap() {
         assert!(!headers.contains_key("x-opencode-session"));
@@ -174,10 +174,10 @@ async fn session_id_echoed_in_an_upstream_error_is_redacted() {
         ("GROK_SEARCH_SESSION_ID", session),
     ]);
     let report = SearchService::new(config).unwrap().doctor().await;
-    let detail = report["grok"]["detail"].as_str().unwrap();
+    let detail = report["ai"]["detail"].as_str().unwrap();
     assert!(detail.contains("<REDACTED>"), "{detail}");
     assert!(!detail.contains("private-session"), "{detail}");
-    assert_eq!(report["grok"]["session_id_configured"], true);
+    assert_eq!(report["ai"]["session_id_configured"], true);
     server.join().unwrap();
 }
 
@@ -213,7 +213,7 @@ async fn session_id_is_preserved_through_key_rotation_and_retry() {
             .unwrap()
             .doctor()
             .await;
-        assert_eq!(report["grok"]["reachable"], true, "{report}");
+        assert_eq!(report["ai"]["reachable"], true, "{report}");
         let requests = server.join().unwrap();
         assert_eq!(requests.len(), 3);
         assert_ne!(requests[0]["authorization"], requests[1]["authorization"]);
