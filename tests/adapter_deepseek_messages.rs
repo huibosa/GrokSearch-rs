@@ -417,6 +417,38 @@ fn embedded_authentication_error_is_an_auth_failure() {
     );
 }
 
+// TokenHub's business-error bodies carry the authentication family as a
+// numeric 6-digit code — `401xxx` mirrors HTTP 401 (e.g. `401002` = invalid
+// API key), as a JSON number or a numeric string. Both are authentication
+// failures so the service reports deepseek_auth_error.
+#[test]
+fn embedded_numeric_business_auth_code_is_an_auth_failure() {
+    for code in [json!(401001), json!("401001"), json!(401002)] {
+        let raw = json!({ "error": { "code": code, "message": "API Key invalid" } });
+        let err = parse_deepseek_messages(&raw).expect_err("embedded errors are failures");
+        assert!(
+            matches!(err, grok_search_rs::error::GrokSearchError::Auth(_)),
+            "code {code} must be an authentication failure, got: {err}"
+        );
+        // The surfaced error names the business code either way it arrived.
+        assert!(err.to_string().contains("401"), "{err}");
+    }
+}
+
+// Every other documented business family stays a provider failure: `400xxx`
+// parameter errors, `402xxx` service-not-enabled/quota, `429xxx` rate limits.
+#[test]
+fn embedded_numeric_business_codes_outside_the_auth_family_stay_provider_failures() {
+    for code in [json!(400001), json!(402001), json!(429100)] {
+        let raw = json!({ "error": { "code": code, "message": "failed" } });
+        let err = parse_deepseek_messages(&raw).expect_err("embedded errors are failures");
+        assert!(
+            matches!(err, grok_search_rs::error::GrokSearchError::Provider(_)),
+            "code {code} must stay a provider failure, got: {err}"
+        );
+    }
+}
+
 // A body that is not a Messages payload at all is a parse failure.
 #[test]
 fn non_message_body_is_a_parse_failure() {

@@ -781,6 +781,35 @@ async fn web_search_maps_http_401_to_deepseek_auth_error() {
     server.join().unwrap();
 }
 
+// TokenHub's numeric business authentication code (401xxx, mirroring HTTP 401)
+// embedded in an HTTP-200 body is an authentication failure end to end: the
+// service names deepseek_auth_error, and the echoed key is redacted.
+#[tokio::test]
+async fn web_search_maps_numeric_business_auth_code_to_deepseek_auth_error() {
+    let body = json!({
+        "error": { "code": 401001, "message": "invalid api key: th-key rejected" }
+    });
+    let (url, server) = gateway(vec![(200, body)]);
+    let service = deepseek_service_over_gateway(&url, &[("GROK_SEARCH_FALLBACK_SOURCES", "3")]);
+
+    let output = service
+        .web_search(WebSearchInput {
+            query: "tokio deadline patterns".to_string(),
+            ..Default::default()
+        })
+        .await
+        .expect("fallback output");
+
+    assert!(output.fallback_used, "{}", output.content);
+    assert_eq!(
+        output.fallback_reason.as_deref(),
+        Some("deepseek_auth_error"),
+        "{}",
+        output.content
+    );
+    server.join().unwrap();
+}
+
 // Cited and opened evidence survives used_sources_only and leads the list —
 // the response budget's head-preservation contract holds for DeepSeek
 // evidence exactly as for the other providers.
