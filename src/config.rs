@@ -763,6 +763,22 @@ fn normalize_plain_base(url: &str) -> String {
     url.trim().trim_end_matches('/').to_string()
 }
 
+/// Normalize a TokenHub base URL: accept the bare platform base, a `/v1`
+/// base, or a full `/v1/messages` endpoint, converging on the bare base (the
+/// DeepSeek provider appends `/v1/messages`).
+pub fn normalize_tokenhub_base(url: &str) -> String {
+    let mut value = url.trim().trim_end_matches('/').to_string();
+    // Longest suffix first: a full endpoint also ends with the shorter ones.
+    for suffix in ["/v1/messages", "/messages", "/v1"] {
+        if value.ends_with(suffix) {
+            let keep = value.len() - suffix.len();
+            value.truncate(keep);
+            value = value.trim_end_matches('/').to_string();
+        }
+    }
+    value
+}
+
 fn normalize_firecrawl_base(url: &str) -> String {
     let mut value = normalize_plain_base(url);
     // Default to v2 while allowing legacy deployments to explicitly use v1.

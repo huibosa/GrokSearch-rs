@@ -167,6 +167,15 @@ pub async fn post_json(
         .map_err(|failure| failure.error)
 }
 
+/// How an AI request authenticates. All schemes share the same bounded
+/// retry/deadline/redaction discipline below.
+pub(crate) enum AiAuthScheme {
+    /// `Authorization: Bearer <token>` (Grok Responses, OpenAI-compatible).
+    Bearer,
+    /// `x-api-key: <token>` (TokenHub's Anthropic-compatible Messages path).
+    XApiKey,
+}
+
 /// One bounded AI attempt sequence. Key failover and transient retries share
 /// the caller's deadline; the retry counter never resets when keys rotate.
 #[allow(clippy::too_many_arguments)]
@@ -178,6 +187,8 @@ pub(crate) async fn post_ai_json(
     label: &str,
     deadline: tokio::time::Instant,
     session_id: Option<&reqwest::header::HeaderValue>,
+    scheme: AiAuthScheme,
+    extra_headers: &[(&'static str, &'static str)],
 ) -> Result<Value> {
     let timeout = || GrokSearchError::Timeout(format!("{label} request deadline reached"));
     let count = credential.credential_count().max(1);
@@ -198,9 +209,18 @@ pub(crate) async fn post_ai_json(
             return Err(timeout());
         }
         let token = &tokens[(start + offset) % count];
-        let mut request = client.post(endpoint).bearer_auth(token).json(body);
+        let mut request = match scheme {
+            AiAuthScheme::Bearer => client.post(endpoint).bearer_auth(token).json(body),
+            AiAuthScheme::XApiKey => client
+                .post(endpoint)
+                .header("x-api-key", token)
+                .json(body),
+        };
         if let Some(value) = session_id {
             request = request.header("x-opencode-session", value);
+        }
+        for (name, value) in extra_headers {
+            request = request.header(*name, *value);
         }
         let result = tokio::time::timeout_at(deadline, send_json(request, label))
             .await

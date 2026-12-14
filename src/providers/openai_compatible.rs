@@ -4,7 +4,7 @@ use crate::config::normalize_v1_base;
 use crate::credentials::{CredentialProvider, StaticApiKeyCredential};
 use crate::error::Result;
 use crate::model::search::{SearchRequest, SearchResponse};
-use crate::providers::http::{build_client, parse_session_id, post_ai_json};
+use crate::providers::http::{build_client, parse_session_id, post_ai_json, AiAuthScheme};
 use reqwest::Client;
 use std::sync::Arc;
 use std::time::Duration;
@@ -101,6 +101,8 @@ impl OpenAICompatProvider {
             "OpenAI-compatible",
             deadline,
             self.session_id.as_ref(),
+            AiAuthScheme::Bearer,
+            &[],
         )
         .await?;
         parse_chat_completions(&raw)

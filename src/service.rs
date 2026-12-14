@@ -75,6 +75,21 @@ impl AiProvider for crate::providers::openai_compatible::OpenAICompatProvider {
 }
 
 #[async_trait]
+impl AiProvider for crate::providers::deepseek::DeepSeekProvider {
+    async fn search(&self, request: &SearchRequest) -> Result<SearchResponse> {
+        crate::providers::deepseek::DeepSeekProvider::search(self, request).await
+    }
+    async fn search_with_deadline(
+        &self,
+        request: &SearchRequest,
+        deadline: tokio::time::Instant,
+    ) -> Result<SearchResponse> {
+        crate::providers::deepseek::DeepSeekProvider::search_with_deadline(self, request, deadline)
+            .await
+    }
+}
+
+#[async_trait]
 impl SourceProvider for TavilyProvider {
     async fn search_sources(
         &self,
