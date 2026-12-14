@@ -697,6 +697,12 @@ pub const CONFIG_TEMPLATE: &str = r#"# grok-search-rs global configuration
 # tokenhub_api_url   = "https://tokenhub.tencentmaas.com"
 #                                     # Singapore region: https://tokenhub-intl.tencentmaas.com
 # tokenhub_model     = "deepseek/deepseek-flash"
+#                                     # DeepSeek requests use a fixed quality-first profile
+#                                     # (not configurable): TokenHub's documented
+#                                     # web_search_20250305 / web_search tool on every request,
+#                                     # output_config.effort=high (reasoning_effort overrides it),
+#                                     # temperature 0.5, max_tokens 16384, thinking enabled,
+#                                     # non-streaming Messages.
 
 # ── Required (only for the selected provider) ──────────────────
 # tokenhub_api_key  = "th-..."         # when ai_provider = "deepseek" (the default)
