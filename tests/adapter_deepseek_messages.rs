@@ -435,3 +435,105 @@ fn non_message_body_is_a_parse_failure() {
         );
     }
 }
+
+// ── URL canonicalization: trailing numeric citation fragments ────────────
+//
+// DeepSeek result URLs arrive carrying citation-fragment suffixes (#1, #2,
+// even #6); the same page cited twice (#1 then #2) is one source. Only
+// trailing numeric fragments are removed — query strings and nonnumeric
+// fragments are the URL's real identity.
+
+fn searched_response_with_results(urls: &[&str]) -> serde_json::Value {
+    json!({
+        "id": "msg_urls", "type": "message", "role": "assistant",
+        "model": "deepseek/deepseek-flash",
+        "content": [
+            { "type": "server_tool_use", "id": "srvtoolu_1", "name": "web_search",
+              "input": { "query": "tokio deadline patterns" } },
+            { "type": "web_search_tool_result", "content": urls
+                .iter()
+                .map(|url| json!({ "type": "web_search_result", "url": url, "title": "Page" }))
+                .collect::<Vec<_>>() },
+            { "type": "text", "text": "Answer with https://example.com/base in it." }
+        ],
+        "stop_reason": "end_turn"
+    })
+}
+
+#[test]
+fn trailing_numeric_citation_fragments_are_removed() {
+    let raw = searched_response_with_results(&[
+        "https://example.com/base#1",
+        "https://example.com/other#2",
+    ]);
+    let resp = parse_deepseek_messages(&raw).expect("normalized answer");
+    let urls: Vec<_> = resp.sources.iter().map(|s| s.url.as_str()).collect();
+    assert_eq!(urls, vec!["https://example.com/base", "https://example.com/other"]);
+}
+
+#[test]
+fn repeated_numeric_fragments_are_all_removed() {
+    let raw = searched_response_with_results(&[
+        "https://example.com/base#1#2",
+        "https://example.com/other#2#2",
+    ]);
+    let resp = parse_deepseek_messages(&raw).expect("normalized answer");
+    let urls: Vec<_> = resp.sources.iter().map(|s| s.url.as_str()).collect();
+    assert_eq!(urls, vec!["https://example.com/base", "https://example.com/other"]);
+}
+
+#[test]
+fn same_page_cited_as_different_numbers_dedupes_to_one_source() {
+    let raw = searched_response_with_results(&[
+        "https://example.com/base#1",
+        "https://example.com/base#2",
+    ]);
+    let resp = parse_deepseek_messages(&raw).expect("normalized answer");
+    assert_eq!(resp.sources.len(), 1);
+    assert_eq!(resp.sources[0].url, "https://example.com/base");
+}
+
+#[test]
+fn query_strings_are_preserved_by_fragment_removal() {
+    let raw = searched_response_with_results(&[
+        "https://example.com/base?from_column=20421#1",
+        "https://example.com/other?policyId=1003#3",
+    ]);
+    let resp = parse_deepseek_messages(&raw).expect("normalized answer");
+    let urls: Vec<_> = resp.sources.iter().map(|s| s.url.as_str()).collect();
+    assert_eq!(
+        urls,
+        vec![
+            "https://example.com/base?from_column=20421",
+            "https://example.com/other?policyId=1003"
+        ]
+    );
+}
+
+#[test]
+fn nonnumeric_fragments_are_preserved() {
+    let raw = searched_response_with_results(&[
+        "https://example.com/manual#section-14",
+        "https://example.com/spec#results",
+        "https://example.com/empty-fragment#",
+    ]);
+    let resp = parse_deepseek_messages(&raw).expect("normalized answer");
+    let urls: Vec<_> = resp.sources.iter().map(|s| s.url.as_str()).collect();
+    assert_eq!(
+        urls,
+        vec![
+            "https://example.com/manual#section-14",
+            "https://example.com/spec#results",
+            "https://example.com/empty-fragment#"
+        ]
+    );
+}
+
+// A nonnumeric trailing fragment also stops removal of numeric fragments
+// before it — only the trailing numeric ones are citation artifacts.
+#[test]
+fn numeric_fragment_before_a_nonnumeric_one_is_kept() {
+    let raw = searched_response_with_results(&["https://example.com/base#1#section"]);
+    let resp = parse_deepseek_messages(&raw).expect("normalized answer");
+    assert_eq!(resp.sources[0].url, "https://example.com/base#1#section");
+}

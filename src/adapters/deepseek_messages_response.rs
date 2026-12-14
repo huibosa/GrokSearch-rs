@@ -131,7 +131,7 @@ fn collect_search_result(item: &Value, sources: &mut Vec<Source>) {
     if !is_valid_web_url(url) {
         return;
     }
-    let mut source = Source::new(url.trim(), PROVIDER_LABEL);
+    let mut source = Source::new(canonicalize_citation_url(url.trim()), PROVIDER_LABEL);
     if let Some(title) = item
         .get("title")
         .and_then(Value::as_str)
@@ -158,6 +158,25 @@ fn is_valid_web_url(url: &str) -> bool {
         }
         Err(_) => false,
     }
+}
+
+/// Strip DeepSeek's trailing numeric citation fragments (`#1`, `#2`, repeated
+/// as `#1#2`) so the same page cited under different numbers is one source.
+/// Only the trailing numeric fragments go — query strings and nonnumeric
+/// fragments are the URL's real identity, and a nonnumeric fragment stops the
+/// strip. Runs before deduplication; DeepSeek-specific (spec #2) — Grok and
+/// OpenAI-compatible adapters do not canonicalize.
+fn canonicalize_citation_url(url: &str) -> String {
+    let mut url = url.to_string();
+    while let Some(index) = url.rfind('#') {
+        let fragment = &url[index + 1..];
+        if !fragment.is_empty() && fragment.chars().all(|c| c.is_ascii_digit()) {
+            url.truncate(index);
+        } else {
+            break;
+        }
+    }
+    url
 }
 
 /// Recognize a top-level provider error embedded in an HTTP-200 Messages
