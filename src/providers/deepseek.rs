@@ -2,7 +2,7 @@ use crate::adapters::deepseek_messages_request::to_deepseek_messages_payload;
 use crate::adapters::deepseek_messages_response::parse_deepseek_messages;
 use crate::config::normalize_tokenhub_base;
 use crate::credentials::{CredentialProvider, StaticApiKeyCredential};
-use crate::error::Result;
+use crate::error::{GrokSearchError, Result};
 use crate::model::search::{SearchRequest, SearchResponse};
 use crate::providers::http::{build_client, post_ai_json, AiAuthScheme};
 use reqwest::Client;
@@ -93,22 +93,42 @@ impl DeepSeekProvider {
         // so they go through the same secret redaction as wire failures.
         match parse_deepseek_messages(&raw) {
             Ok(response) => Ok(response),
-            Err(err) => Err(crate::providers::http::redact_ai_error(
+            Err(err) => Err(redact_adapter_error(
                 err,
                 &configured_tokens(self.credential.as_ref(), deadline).await,
-                None,
             )),
         }
     }
+}
+
+/// Redact an adapter-level error against the resolved TokenHub keys, and fail
+/// closed when none could be resolved: the error carries upstream text, and if
+/// the configured credentials cannot be read back to redact it — for instance
+/// because the caller's deadline is already spent by the time the embedded
+/// error is parsed — that text cannot be proven secret-free, so the upstream
+/// detail is withheld entirely. The error category is preserved either way, so
+/// the service's fallback mapping (`deepseek_auth_error`,
+/// `deepseek_provider_error`, `deepseek_parse_error`) is unchanged.
+fn redact_adapter_error(err: GrokSearchError, tokens: &[String]) -> GrokSearchError {
+    if tokens.is_empty() {
+        const DETAIL_WITHHELD: &str = "DeepSeek Messages error detail withheld: no configured \
+             TokenHub credential could be resolved for redaction";
+        return match err {
+            GrokSearchError::Provider(_) => GrokSearchError::Provider(DETAIL_WITHHELD.into()),
+            GrokSearchError::Auth(_) => GrokSearchError::Auth(DETAIL_WITHHELD.into()),
+            GrokSearchError::Parse(_) => GrokSearchError::Parse(DETAIL_WITHHELD.into()),
+            other => other,
+        };
+    }
+    crate::providers::http::redact_ai_error(err, tokens, None)
 }
 
 /// Best-effort resolution of every configured TokenHub credential within the
 /// caller's deadline. An error surfaced after the wire call succeeded may echo
 /// any configured keyring entry, not only the one that signed the request, so
 /// redaction has to see them all — exactly like the wire path does. Entries
-/// that fail to resolve are skipped: an unresolved key was never sent, so it
-/// cannot have been echoed, and a fully empty set leaves the error text
-/// untouched (redaction without tokens is the identity).
+/// that fail to resolve are skipped; if none resolve at all, the caller fails
+/// closed rather than returning upstream text it cannot prove secret-free.
 async fn configured_tokens(
     credential: &dyn CredentialProvider,
     deadline: tokio::time::Instant,
@@ -123,4 +143,59 @@ async fn configured_tokens(
         }
     }
     tokens
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Fails closed: when no configured credential can be resolved to redact an
+    // adapter-level error (e.g. the deadline is already spent by the time an
+    // HTTP-200 embedded error is parsed), the upstream detail is withheld — it
+    // cannot be proven secret-free — while the error category is preserved so
+    // the service still maps it to deepseek_auth_error /
+    // deepseek_provider_error / deepseek_parse_error.
+    #[test]
+    fn adapter_errors_fail_closed_when_no_credential_can_be_resolved() {
+        let secret = "th-unresolvable-key";
+
+        let auth = redact_adapter_error(
+            GrokSearchError::Auth(format!("invalid x-api-key: {secret} rejected")),
+            &[],
+        );
+        assert!(
+            matches!(auth, GrokSearchError::Auth(_)),
+            "the auth category must be preserved, got: {auth}"
+        );
+        assert!(
+            !auth.to_string().contains(secret),
+            "unredacted upstream detail surfaced: {auth}"
+        );
+
+        let provider = redact_adapter_error(
+            GrokSearchError::Provider(format!("rejected {secret}: search backend down")),
+            &[],
+        );
+        assert!(
+            matches!(provider, GrokSearchError::Provider(_)),
+            "the provider category must be preserved, got: {provider}"
+        );
+        assert!(
+            !provider.to_string().contains(secret),
+            "unredacted upstream detail surfaced: {provider}"
+        );
+
+        let parse = redact_adapter_error(
+            GrokSearchError::Parse(format!("{secret}: not a message payload")),
+            &[],
+        );
+        assert!(
+            matches!(parse, GrokSearchError::Parse(_)),
+            "the parse category must be preserved, got: {parse}"
+        );
+        assert!(
+            !parse.to_string().contains(secret),
+            "unredacted upstream detail surfaced: {parse}"
+        );
+    }
 }

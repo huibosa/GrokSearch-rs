@@ -403,6 +403,46 @@ async fn wire_still_rotates_keys_on_http_401() {
     assert_eq!(captured.len(), 2, "both configured keys must be tried");
 }
 
+// A deadline that is already spent before the call fails the request before
+// the wire: no upstream body — embedded error or otherwise — is ever read, so
+// nothing but the bounded timeout error can surface.
+#[tokio::test]
+async fn wire_with_a_spent_deadline_never_surfaces_upstream_detail() {
+    let body = json!({
+        "type": "error",
+        "error": {
+            "type": "authentication_error",
+            "message": "invalid x-api-key: th-secret-key rejected"
+        }
+    });
+    let (url, server) = gateway(vec![(200, body)]);
+    let provider = DeepSeekProvider::new(
+        url,
+        "th-secret-key",
+        "deepseek/deepseek-flash",
+        Duration::from_secs(5),
+    );
+    let error = provider
+        .search_with_deadline(
+            &sample_request(),
+            tokio::time::Instant::now() - Duration::from_millis(1),
+        )
+        .await
+        .expect_err("a spent deadline must fail the call");
+    assert!(
+        matches!(error, grok_search_rs::error::GrokSearchError::Timeout(_)),
+        "a spent deadline must be a timeout failure, got: {error}"
+    );
+    assert!(
+        !error.to_string().contains("th-secret-key")
+            && !error.to_string().contains("invalid x-api-key"),
+        "unredacted upstream detail surfaced: {error}"
+    );
+    // The gateway is never contacted: the scripted response is never served, so
+    // the listener thread is still parked on accept() — nothing to join.
+    drop(server);
+}
+
 // Grok-specific settings (model, endpoint, session, web-search and X-search
 // toggles, OAuth mode) have no effect under DeepSeek selection: the request
 // goes to the TokenHub endpoint with the TokenHub model and the documented
