@@ -201,6 +201,127 @@ async fn web_search_fallback_reason_reflects_grok_error_kind() {
     );
 }
 
+/// Stands in for the OpenAI-compatible provider: a verified answer whose
+/// native sources carry the adapter's `openai_compatible` label.
+struct CompatAnswerAiProvider;
+
+#[async_trait]
+impl AiProvider for CompatAnswerAiProvider {
+    async fn search(&self, _request: &SearchRequest) -> Result<SearchResponse> {
+        Ok(SearchResponse {
+            content: "Answer grounded in gateway citations.".to_string(),
+            sources: vec![Source::new(
+                "https://example.com/compat-native",
+                "openai_compatible",
+            )],
+        })
+    }
+}
+
+// An explicit openai_compatible selection must identify itself truthfully on
+// the success path: the result label names the selected integration, and the
+// native sources keep the adapter's provider label.
+#[tokio::test]
+async fn openai_compatible_selection_reports_truthful_provenance() {
+    let service = SearchService::fake_custom(
+        Some(Arc::new(CompatAnswerAiProvider)),
+        Arc::new(CountingSourceProvider::default()),
+        None,
+        [("GROK_SEARCH_AI_PROVIDER", "openai_compatible")],
+    );
+
+    let output = service
+        .web_search(WebSearchInput {
+            query: "OpenAI official updates".to_string(),
+            ..Default::default()
+        })
+        .await
+        .expect("search output");
+
+    assert!(!output.fallback_used);
+    assert_eq!(output.fallback_reason, None);
+    assert_eq!(output.search_provider, "openai_compatible");
+    assert!(output
+        .sources
+        .iter()
+        .any(|source| source.provider == "openai_compatible"));
+    // Source Provider labels are untouched by provider selection.
+    assert!(output
+        .sources
+        .iter()
+        .any(|source| source.provider == "tavily_enrichment"));
+}
+
+// A failing selected AI provider must be named in the fallback reason and the
+// degraded-path text; the fallback keeps `source_fallback` and the unchanged
+// Source Provider labels.
+#[tokio::test]
+async fn openai_compatible_selection_fallback_names_the_selected_provider() {
+    let service = SearchService::fake_custom(
+        Some(Arc::new(TimeoutAiProvider)),
+        Arc::new(CountingSourceProvider::default()),
+        None,
+        [("GROK_SEARCH_AI_PROVIDER", "openai_compatible")],
+    );
+
+    let output = service
+        .web_search(WebSearchInput {
+            query: "anything".to_string(),
+            ..Default::default()
+        })
+        .await
+        .expect("fallback output");
+
+    assert!(output.fallback_used);
+    assert_eq!(
+        output.fallback_reason,
+        Some("openai_compatible_timeout".to_string())
+    );
+    assert_eq!(output.search_provider, "source_fallback");
+    assert!(
+        output.content.contains("OpenAI-compatible"),
+        "content must name the selected provider: {}",
+        output.content
+    );
+    assert!(
+        !output.content.contains("Grok Responses"),
+        "content must not describe another provider: {}",
+        output.content
+    );
+    assert!(output
+        .sources
+        .iter()
+        .all(|source| source.provider == "tavily_fallback"));
+}
+
+// An unverifiable answer (content but no native sources) under an
+// openai_compatible selection routes to the source fallback with the
+// selection-prefixed reason.
+#[tokio::test]
+async fn openai_compatible_unverifiable_answer_uses_selection_prefixed_reason() {
+    let service = SearchService::fake_custom(
+        Some(Arc::new(EmptySourcesAiProvider)),
+        Arc::new(CountingSourceProvider::default()),
+        None,
+        [("GROK_SEARCH_AI_PROVIDER", "openai_compatible")],
+    );
+
+    let output = service
+        .web_search(WebSearchInput {
+            query: "anything".to_string(),
+            ..Default::default()
+        })
+        .await
+        .expect("fallback output");
+
+    assert!(output.fallback_used);
+    assert_eq!(
+        output.fallback_reason,
+        Some("openai_compatible_sources_empty".to_string())
+    );
+    assert_eq!(output.search_provider, "source_fallback");
+}
+
 #[tokio::test]
 async fn web_search_falls_back_to_tavily_when_grok_has_no_sources() {
     let source_provider = CountingSourceProvider::default();

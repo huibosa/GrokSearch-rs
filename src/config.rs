@@ -680,10 +680,24 @@ pub const CONFIG_TEMPLATE: &str = r#"# grok-search-rs global configuration
 # All keys below are commented out; uncomment and fill what you need.
 # Unknown keys are rejected — typos surface as errors, not silent drops.
 
-# ── Required ──────────────────────────────────────────────────
+# ── AI Search Provider (choose one explicitly) ─────────────────
+# ai_provider = "deepseek"            # deepseek | grok | openai_compatible
+#                                     # default: deepseek. Never inferred from
+#                                     # which credentials are set: select the
+#                                     # provider here and set ITS key below.
+#                                     # An invalid value is a configuration
+#                                     # error, not a silent default.
+# tokenhub_api_key = "th-..."         # deepseek: TokenHub key (required)
+#                                     # https://tokenhub.tencentmaas.com
+# tokenhub_api_url = "https://tokenhub.tencentmaas.com/v1"
+# tokenhub_model   = "deepseek/deepseek-flash"
+
+# ── Grok credentials (needed when ai_provider = "grok") ───────
 # grok_api_key   = "xai-..."          # xAI / Grok key   https://x.ai/api
 # grok_auth_mode = "api_key"          # api_key | oauth
 # grok_auth_file = "C:\\Users\\you\\.config\\grok-search-rs\\auth.json"
+
+# ── Source providers (unchanged by provider selection) ────────
 # tavily_api_key = "tvly-..."         # Tavily key       https://tavily.com
 #                                     # comma-separated list rotates keys round-robin
 #                                     # e.g. "tvly-a,tvly-b" (failover on 401/429/432/433)
@@ -708,11 +722,11 @@ pub const CONFIG_TEMPLATE: &str = r#"# grok-search-rs global configuration
 # tinyfish_fetch_api_url  = "https://api.fetch.tinyfish.ai"
 # exa_api_url             = "https://api.exa.ai"
 
-# ── OpenAI-compatible transport (alternative to grok_*) ───────
-# Set these three to use a /v1/chat/completions gateway. When grok_api_key
-# above is also set, it wins; otherwise these three pick the chat-completions
-# transport. Source extraction supports OpenAI annotations, Perplexity-style
-# citations, marybrown's top-level search_sources, and inline [[n]](url).
+# ── OpenAI-compatible provider (select ai_provider = "openai_compatible") ──
+# Set these three to use a /v1/chat/completions gateway. Setting them alone
+# selects nothing — the explicit selector above does. Source extraction
+# supports OpenAI annotations, Perplexity-style citations, marybrown's
+# top-level search_sources, and inline [[n]](url).
 # openai_compatible_api_url = "https://your-gateway/v1"
 # openai_compatible_api_key = "sk-..."
 # openai_compatible_model   = "grok-4.3-fast"
