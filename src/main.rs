@@ -1,6 +1,6 @@
 use std::io::{IsTerminal, Write};
 
-use grok_search_rs::config::{self, AuthMode, Config, InitOutcome};
+use grok_search_rs::config::{self, Config, InitOutcome};
 
 fn main() -> anyhow::Result<()> {
     build_runtime()?.block_on(async_main())
@@ -75,11 +75,16 @@ async fn async_main() -> anyhow::Result<()> {
 
     let cfg = Config::load();
 
-    // Detect interactive run with missing credentials for the SELECTED provider
-    // and print a friendly onboarding guide instead of a cryptic error. MCP
-    // clients always pipe stdio, so a TTY here means the user ran the binary
-    // directly.
-    if selected_provider_key_missing(&cfg) && std::io::stdin().is_terminal() {
+    // Interactive run: print a friendly onboarding guide instead of a cryptic
+    // error when the SELECTED provider's credential is missing. The selector
+    // is validated first, so a typo in GROK_SEARCH_AI_PROVIDER surfaces the
+    // configuration error instead of printing the guide and exiting
+    // successfully. MCP clients always pipe stdio, so a TTY here means the user
+    // ran the binary directly.
+    if grok_search_rs::service::stdio_startup(&cfg)?
+        == grok_search_rs::service::StdioStartup::MissingSelectedKey
+        && std::io::stdin().is_terminal()
+    {
         print_setup_guide();
         return Ok(());
     }
@@ -169,22 +174,6 @@ fn run_init() -> anyhow::Result<()> {
         }
     }
     Ok(())
-}
-
-/// Whether the SELECTED AI Search Provider's credential is missing. Only that
-/// matters for the interactive onboarding guide: unselected providers' keys
-/// are never required.
-fn selected_provider_key_missing(cfg: &Config) -> bool {
-    use grok_search_rs::config::AiProviderKind;
-    match cfg.ai_provider {
-        AiProviderKind::Deepseek => cfg.tokenhub_api_key.is_none(),
-        AiProviderKind::Grok => {
-            cfg.grok_auth_mode == AuthMode::ApiKey && cfg.grok_api_key.is_none()
-        }
-        AiProviderKind::OpenAiCompatible => {
-            cfg.openai_compatible_api_key.is_none() || cfg.openai_compatible_api_url.is_none()
-        }
-    }
 }
 
 fn print_setup_guide() {

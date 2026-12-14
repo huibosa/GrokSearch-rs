@@ -37,6 +37,79 @@ fn service_requires_selected_provider_credentials() {
     assert!(SearchService::new(deepseek_ok).is_ok());
 }
 
+// Interactive stdio startup decides what to do BEFORE constructing a service.
+// The selector is validated first: an invalid GROK_SEARCH_AI_PROVIDER must
+// surface the configuration error even when the selected provider's key is
+// also missing. Regression: the interactive path used to check the missing
+// key first, print the onboarding guide, and exit successfully — hiding the
+// typo entirely. `stdio_startup` is the seam the binary consults, so this
+// locks the ordering without requiring a real TTY.
+#[test]
+fn stdio_startup_validates_the_selector_before_the_onboarding_path() {
+    let cfg = grok_search_rs::config::Config::from_env_map([
+        ("GROK_SEARCH_AI_PROVIDER", "deepseekg"),
+        // No TokenHub key either: both decisions are in play, and the
+        // selector error must win.
+    ]);
+    let error = match grok_search_rs::service::stdio_startup(&cfg) {
+        Ok(action) => {
+            panic!("an invalid selector must fail startup before onboarding, got {action:?}")
+        }
+        Err(error) => error,
+    };
+    let message = error.to_string();
+    assert!(message.contains("GROK_SEARCH_AI_PROVIDER"), "{message}");
+    assert!(
+        message.contains("\"deepseek\", \"grok\", or \"openai_compatible\""),
+        "must name the valid values: {message}"
+    );
+    assert!(message.contains("deepseekg"), "{message}");
+}
+
+#[test]
+fn stdio_startup_keeps_valid_missing_key_onboarding_and_complete_configs() {
+    use grok_search_rs::config::Config;
+    use grok_search_rs::service::{stdio_startup, StdioStartup};
+
+    let expect = |config: Config, wanted: StdioStartup| match stdio_startup(&config) {
+        Ok(action) if action == wanted => {}
+        other => panic!("expected {wanted:?}, got {other:?}"),
+    };
+
+    // Valid selections with a missing key still request the onboarding guide.
+    expect(
+        Config::from_env_map([] as [(&str, &str); 0]),
+        StdioStartup::MissingSelectedKey,
+    );
+    expect(
+        Config::from_env_map([("GROK_SEARCH_AI_PROVIDER", "grok")]),
+        StdioStartup::MissingSelectedKey,
+    );
+    expect(
+        Config::from_env_map([
+            ("GROK_SEARCH_AI_PROVIDER", "openai_compatible"),
+            ("OPENAI_COMPATIBLE_API_URL", "https://example.com/v1"),
+        ]),
+        StdioStartup::MissingSelectedKey,
+    );
+
+    // Grok OAuth resolves its credential from the auth file instead, so it
+    // never requests the API-key onboarding guide.
+    expect(
+        Config::from_env_map([
+            ("GROK_SEARCH_AI_PROVIDER", "grok"),
+            ("GROK_SEARCH_AUTH_MODE", "oauth"),
+        ]),
+        StdioStartup::Serve,
+    );
+
+    // A complete config serves.
+    expect(
+        Config::from_env_map([("TOKENHUB_API_KEY", "th-ok")]),
+        StdioStartup::Serve,
+    );
+}
+
 #[tokio::test]
 async fn web_search_returns_content_and_caches_sources() {
     let service = SearchService::fake_with_sources();

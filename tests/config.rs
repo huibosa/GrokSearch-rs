@@ -118,6 +118,48 @@ fn invalid_ai_provider_value_fails_service_construction() {
     );
 }
 
+// A blank Grok key is no credential: kept as `Some("")` it would construct a
+// Grok provider that sends an empty bearer token and 401s on every call,
+// instead of failing closed at construction like any other missing key.
+#[test]
+fn blank_grok_key_reads_as_absent_and_fails_selected_grok_construction() {
+    for raw in ["", "   "] {
+        let cfg = Config::from_env_map([
+            ("GROK_SEARCH_AI_PROVIDER", "grok"),
+            ("GROK_SEARCH_API_KEY", raw),
+        ]);
+        assert_eq!(
+            cfg.grok_api_key, None,
+            "raw value {raw:?} must read as absent"
+        );
+
+        let error = grok_search_rs::service::SearchService::new(cfg)
+            .err()
+            .expect("grok selection with a blank key must fail closed");
+        assert!(
+            error.to_string().contains("GROK_SEARCH_API_KEY"),
+            "{}",
+            error
+        );
+    }
+
+    // Valid credentials still read through untouched.
+    let valid = Config::from_env_map([
+        ("GROK_SEARCH_AI_PROVIDER", "grok"),
+        ("GROK_SEARCH_API_KEY", "xai-real"),
+    ]);
+    assert_eq!(valid.grok_api_key.as_deref(), Some("xai-real"));
+
+    // Unselected-provider behavior is unchanged: a blank Grok key never
+    // matters under the default deepseek selection, which still names its own
+    // missing key.
+    let deepseek = Config::from_env_map([("GROK_SEARCH_API_KEY", "")]);
+    let error = grok_search_rs::service::SearchService::new(deepseek)
+        .err()
+        .expect("deepseek without a TokenHub key must still fail");
+    assert!(error.to_string().contains("TOKENHUB_API_KEY"), "{}", error);
+}
+
 #[test]
 fn ai_provider_and_tokenhub_config_load_from_toml_with_env_precedence() {
     let dir = tempdir().unwrap();
@@ -150,19 +192,55 @@ tokenhub_model   = "deepseek/from-file"
     assert_eq!(overridden.tokenhub_api_key.as_deref(), Some("th-from-file"));
 }
 
+// Consolidates three former tests that asserted the same TokenHub masking
+// against slightly different selectors: the key must never appear in Debug
+// output or redacted diagnostics, while the provider selection itself stays
+// readable for diagnosis. Default (deepseek) and explicit grok selections
+// cover both the unset and set selector paths, and an invalid selector's raw
+// value must not leak either.
 #[test]
-fn tokenhub_key_is_redacted_in_debug_and_diagnostics() {
-    let cfg = Config::from_env_map([("TOKENHUB_API_KEY", "th-secret-value")]);
-    let dbg = format!("{cfg:?}");
-    assert!(!dbg.contains("th-secret-value"), "leaked into Debug: {dbg}");
-    assert!(dbg.contains("tokenhub_api_key: \"set\""), "{dbg}");
-    let diag = cfg.redacted_diagnostics();
+fn tokenhub_key_is_masked_in_debug_and_diagnostics() {
+    let deepseek_default = Config::from_env_map([("TOKENHUB_API_KEY", "th-secret-value")]);
+    let grok_selected = Config::from_env_map([
+        ("GROK_SEARCH_AI_PROVIDER", "grok"),
+        ("TOKENHUB_API_KEY", "th-secret-value"),
+    ]);
+
+    for (cfg, selector) in [
+        (&deepseek_default, "ai_provider=deepseek"),
+        (&grok_selected, "ai_provider=grok"),
+    ] {
+        let debug = format!("{cfg:?}");
+        assert!(
+            !debug.contains("th-secret-value"),
+            "leaked into Debug: {debug}"
+        );
+        assert!(debug.contains("tokenhub_api_key: \"set\""), "{debug}");
+
+        let diagnostics = cfg.redacted_diagnostics();
+        assert!(
+            !diagnostics.contains("th-secret-value"),
+            "leaked into diagnostics: {diagnostics}"
+        );
+        assert!(
+            diagnostics.contains("tokenhub_api_key=set"),
+            "{diagnostics}"
+        );
+        assert!(diagnostics.contains(selector), "{diagnostics}");
+    }
+
+    // The selection itself stays readable in Debug output for diagnosis.
     assert!(
-        !diag.contains("th-secret-value"),
-        "leaked into diagnostics: {diag}"
+        format!("{grok_selected:?}").contains("Grok"),
+        "selected provider must stay readable in Debug"
     );
-    assert!(diag.contains("tokenhub_api_key=set"), "{diag}");
-    assert!(diag.contains("ai_provider=deepseek"), "{diag}");
+
+    // An invalid selector's raw value never reaches diagnostics either.
+    let invalid = Config::from_env_map([("GROK_SEARCH_AI_PROVIDER", "secret-typo")]);
+    assert!(
+        !invalid.redacted_diagnostics().contains("secret-typo"),
+        "invalid selector value leaked into diagnostics"
+    );
 }
 
 #[test]
@@ -898,45 +976,4 @@ tokenhub_model   = "deepseek/deepseek-chat"
         "https://tokenhub-intl.tencentmaas.com"
     );
     assert_eq!(cfg.tokenhub_model, "deepseek/deepseek-chat");
-}
-
-#[test]
-fn redacted_diagnostics_report_selection_and_mask_the_tokenhub_key() {
-    let cfg = Config::from_env_map([
-        ("GROK_SEARCH_AI_PROVIDER", "grok"),
-        ("TOKENHUB_API_KEY", "th-secret-value"),
-    ]);
-    let diagnostics = cfg.redacted_diagnostics();
-    assert!(diagnostics.contains("ai_provider=grok"), "{diagnostics}");
-    assert!(
-        diagnostics.contains("tokenhub_api_key=set"),
-        "{diagnostics}"
-    );
-    assert!(
-        !diagnostics.contains("th-secret-value"),
-        "tokenhub key must never appear in diagnostics: {diagnostics}"
-    );
-
-    // An invalid selector's raw value never reaches diagnostics either.
-    let cfg = Config::from_env_map([("GROK_SEARCH_AI_PROVIDER", "secret-typo")]);
-    assert!(
-        !cfg.redacted_diagnostics().contains("secret-typo"),
-        "invalid selector value leaked into diagnostics"
-    );
-}
-
-#[test]
-fn debug_output_does_not_leak_the_tokenhub_key() {
-    let cfg = Config::from_env_map([
-        ("TOKENHUB_API_KEY", "th-secret-value"),
-        ("GROK_SEARCH_AI_PROVIDER", "grok"),
-    ]);
-    let debug = format!("{cfg:?}");
-    assert!(!debug.contains("th-secret-value"), "{debug}");
-    assert!(
-        debug.contains("tokenhub_api_key: \"set\""),
-        "expected masked set marker in: {debug}"
-    );
-    // The selection stays readable for diagnosis.
-    assert!(debug.contains("Grok"), "{debug}");
 }
