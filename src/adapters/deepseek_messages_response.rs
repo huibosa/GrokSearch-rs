@@ -136,7 +136,8 @@ fn collect_search_results(value: Option<&Value>, sources: &mut Vec<Source>) {
 fn is_valid_web_url(url: &str) -> bool {
     match url::Url::parse(url.trim()) {
         Ok(parsed) => {
-            matches!(parsed.scheme(), "http" | "https") && parsed.host_str().is_some_and(|h| !h.is_empty())
+            matches!(parsed.scheme(), "http" | "https")
+                && parsed.host_str().is_some_and(|h| !h.is_empty())
         }
         Err(_) => false,
     }

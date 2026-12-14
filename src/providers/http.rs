@@ -211,10 +211,7 @@ pub(crate) async fn post_ai_json(
         let token = &tokens[(start + offset) % count];
         let mut request = match scheme {
             AiAuthScheme::Bearer => client.post(endpoint).bearer_auth(token).json(body),
-            AiAuthScheme::XApiKey => client
-                .post(endpoint)
-                .header("x-api-key", token)
-                .json(body),
+            AiAuthScheme::XApiKey => client.post(endpoint).header("x-api-key", token).json(body),
         };
         if let Some(value) = session_id {
             request = request.header("x-opencode-session", value);

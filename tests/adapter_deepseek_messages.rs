@@ -54,8 +54,16 @@ fn payload_maps_each_explicit_reasoning_effort_override() {
         let mut req = sample_request();
         req.reasoning_effort = Some(effort.into());
         let payload = to_deepseek_messages_payload(&req, "deepseek/deepseek-flash");
-        assert_eq!(payload["output_config"], json!({ "effort": effort }), "{effort}");
-        assert_eq!(payload["thinking"], json!({ "type": "enabled" }), "{effort}");
+        assert_eq!(
+            payload["output_config"],
+            json!({ "effort": effort }),
+            "{effort}"
+        );
+        assert_eq!(
+            payload["thinking"],
+            json!({ "type": "enabled" }),
+            "{effort}"
+        );
     }
 }
 
@@ -85,7 +93,10 @@ fn payload_joins_multiple_text_blocks_with_newlines() {
     let mut req = sample_request();
     req.messages = vec![SearchMessage {
         role: "user".into(),
-        content: vec![ContentBlock::text("first part"), ContentBlock::text("second part")],
+        content: vec![
+            ContentBlock::text("first part"),
+            ContentBlock::text("second part"),
+        ],
     }];
     let payload = to_deepseek_messages_payload(&req, "deepseek/deepseek-flash");
     assert_eq!(payload["messages"][0]["content"], "first part\nsecond part");
@@ -96,7 +107,10 @@ fn payload_omits_system_when_absent() {
     let mut req = sample_request();
     req.system = None;
     let payload = to_deepseek_messages_payload(&req, "deepseek/deepseek-flash");
-    assert!(payload.get("system").is_none(), "system must be omitted when unset");
+    assert!(
+        payload.get("system").is_none(),
+        "system must be omitted when unset"
+    );
 }
 
 #[test]
@@ -104,7 +118,10 @@ fn payload_omits_system_when_blank() {
     let mut req = sample_request();
     req.system = Some("   ".into());
     let payload = to_deepseek_messages_payload(&req, "deepseek/deepseek-flash");
-    assert!(payload.get("system").is_none(), "blank system must be omitted");
+    assert!(
+        payload.get("system").is_none(),
+        "blank system must be omitted"
+    );
 }
 
 // ── Response normalization ────────────────────────────────────────────────
@@ -172,10 +189,7 @@ fn happy_path_normalizes_into_verifiable_answer() {
 #[test]
 fn duplicate_urls_dedupe_to_first_occurrence() {
     let mut raw = happy_response();
-    raw["content"]
-        .as_array_mut()
-        .unwrap()
-        .push(json!({
+    raw["content"].as_array_mut().unwrap().push(json!({
         "type": "web_search_tool_result",
         "content": [
             { "type": "web_search_result", "url": "https://docs.example/tokio/time",
@@ -204,10 +218,7 @@ fn junk_titles_are_dropped_not_kept() {
 #[test]
 fn invalid_citation_urls_are_rejected_but_valid_ones_kept() {
     let mut raw = happy_response();
-    raw["content"]
-        .as_array_mut()
-        .unwrap()
-        .push(json!({
+    raw["content"].as_array_mut().unwrap().push(json!({
         "type": "web_search_tool_result",
         "content": [
             { "type": "web_search_result", "url": "ftp://files.example/doc", "title": "ftp" },

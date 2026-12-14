@@ -16,9 +16,7 @@ struct Captured {
     path: String,
 }
 
-fn gateway(
-    responses: Vec<(u16, Value)>,
-) -> (String, std::thread::JoinHandle<Vec<Captured>>) {
+fn gateway(responses: Vec<(u16, Value)>) -> (String, std::thread::JoinHandle<Vec<Captured>>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     let server = std::thread::spawn(move || {
@@ -48,7 +46,11 @@ fn gateway(
             let body: Value = serde_json::from_slice(&body_bytes).unwrap();
             let body_text = response.to_string();
             write!(stream, "HTTP/1.1 {status} Status\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body_text}", body_text.len()).unwrap();
-            requests.push(Captured { headers, body, path });
+            requests.push(Captured {
+                headers,
+                body,
+                path,
+            });
         }
         requests
     });
@@ -111,8 +113,12 @@ fn endpoint_appends_v1_messages_and_normalizes_base() {
             "https://tokenhub-intl.tencentmaas.com/v1/messages",
         ),
     ] {
-        let provider =
-            DeepSeekProvider::new(base, "th-key", "deepseek/deepseek-flash", Duration::from_secs(5));
+        let provider = DeepSeekProvider::new(
+            base,
+            "th-key",
+            "deepseek/deepseek-flash",
+            Duration::from_secs(5),
+        );
         assert_eq!(provider.endpoint(), expected, "base: {base}");
     }
 }

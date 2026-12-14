@@ -9,17 +9,30 @@ use reqwest::Client;
 use std::sync::{Arc, Mutex};
 use url::Url;
 
+// Missing credentials for the SELECTED provider fail directly (no
+// substitution); unselected providers' credentials are unnecessary.
 #[test]
-fn service_requires_grok_search_api_key() {
-    let cfg = grok_search_rs::config::Config::from_env_map([] as [(&str, &str); 0]);
-    let result = SearchService::new(cfg);
-
-    assert!(result.is_err());
-    assert!(result
+fn service_requires_selected_provider_credentials() {
+    // Default selection is DeepSeek: a missing TokenHub key names it.
+    let deepseek = grok_search_rs::config::Config::from_env_map([] as [(&str, &str); 0]);
+    let error = SearchService::new(deepseek)
         .err()
-        .unwrap()
-        .to_string()
-        .contains("GROK_SEARCH_API_KEY"));
+        .expect("default deepseek without a TokenHub key must fail");
+    assert!(error.to_string().contains("TOKENHUB_API_KEY"), "{error}");
+
+    // Explicit Grok selection names the Grok key — TokenHub not needed.
+    let grok = grok_search_rs::config::Config::from_env_map([
+        ("GROK_SEARCH_AI_PROVIDER", "grok"),
+        ("TOKENHUB_API_KEY", "th-unused"),
+    ]);
+    let error = SearchService::new(grok)
+        .err()
+        .expect("grok selection without a Grok key must fail");
+    assert!(error.to_string().contains("GROK_SEARCH_API_KEY"), "{error}");
+
+    // DeepSeek selection needs no Grok credentials at all.
+    let deepseek_ok = grok_search_rs::config::Config::from_env_map([("TOKENHUB_API_KEY", "th-ok")]);
+    assert!(SearchService::new(deepseek_ok).is_ok());
 }
 
 #[tokio::test]
@@ -197,6 +210,128 @@ async fn web_search_fallback_reason_reflects_grok_error_kind() {
         provider_output.fallback_reason,
         Some("grok_provider_error".to_string())
     );
+}
+
+// A fake DeepSeek AI provider: records the request it served and returns a
+// verifiable answer with native deepseek_oem sources.
+struct FakeDeepSeekAiProvider {
+    requests: Arc<Mutex<Vec<SearchRequest>>>,
+}
+
+#[async_trait]
+impl AiProvider for FakeDeepSeekAiProvider {
+    async fn search(&self, request: &SearchRequest) -> Result<SearchResponse> {
+        self.requests
+            .lock()
+            .expect("recorder lock")
+            .push(request.clone());
+        Ok(SearchResponse {
+            content: "DeepSeek answered with verified sources.".to_string(),
+            sources: vec![Source::new("https://docs.example/deepseek", "deepseek_oem")
+                .with_title("DeepSeek docs")],
+        })
+    }
+}
+
+// DeepSeek selection: the output, the answer's native sources, and every label
+// identify deepseek_oem truthfully, while supplemental enrichment keeps its
+// Source Provider labels, budgets, caching, and drill-down behavior.
+#[tokio::test]
+async fn web_search_deepseek_success_labels_enrichment_and_cache() {
+    let source_provider = CountingSourceProvider::default();
+    let search_calls = source_provider.search_calls.clone();
+    let recorder = Arc::new(Mutex::new(Vec::new()));
+    let service = SearchService::fake_custom(
+        Some(Arc::new(FakeDeepSeekAiProvider {
+            requests: recorder.clone(),
+        })),
+        Arc::new(source_provider),
+        None,
+        [
+            ("GROK_SEARCH_AI_PROVIDER", "deepseek"),
+            ("TOKENHUB_API_KEY", "fake-tokenhub"),
+            ("GROK_SEARCH_EXTRA_SOURCES", "2"),
+        ],
+    );
+
+    let output = service
+        .web_search(WebSearchInput {
+            query: "tokio deadline patterns".to_string(),
+            extra_sources: None,
+            ..Default::default()
+        })
+        .await
+        .expect("search output");
+
+    assert_eq!(output.search_provider, "deepseek_oem");
+    assert!(!output.fallback_used);
+    assert_eq!(output.fallback_reason, None);
+    assert_eq!(*search_calls.lock().expect("search call lock"), 1);
+    // Native deepseek source keeps its label; enrichment keeps tavily's.
+    assert!(output
+        .sources
+        .iter()
+        .any(|source| source.provider == "deepseek_oem"));
+    assert!(output
+        .sources
+        .iter()
+        .any(|source| source.provider == "tavily_enrichment"));
+    assert_eq!(output.sources_count, 3);
+
+    // The service stamps the selected provider's default model (TokenHub, not
+    // Grok) into the outgoing request.
+    {
+        let requests = recorder.lock().expect("recorder lock");
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].model, "deepseek/deepseek-flash");
+    }
+
+    // get_sources continuation still serves the cached full set.
+    let cached = service
+        .get_sources(&output.session_id, 0, None)
+        .await
+        .expect("cached sources");
+    assert_eq!(cached.sources_count, output.sources_count);
+    assert!(cached
+        .sources
+        .iter()
+        .any(|source| source.provider == "deepseek_oem"));
+}
+
+// A failing selected provider surfaces reasons prefixed with the selected
+// integration — never "grok" when DeepSeek is the one that failed — and the
+// degraded-path text names the selected provider.
+#[tokio::test]
+async fn web_search_deepseek_fallback_reason_names_the_selected_provider() {
+    let service = SearchService::fake_custom(
+        Some(Arc::new(TimeoutAiProvider)),
+        Arc::new(CountingSourceProvider::default()),
+        None,
+        [
+            ("GROK_SEARCH_AI_PROVIDER", "deepseek"),
+            ("TOKENHUB_API_KEY", "fake-tokenhub"),
+        ],
+    );
+
+    let output = service
+        .web_search(WebSearchInput {
+            query: "anything".to_string(),
+            ..Default::default()
+        })
+        .await
+        .expect("fallback output");
+
+    assert!(output.fallback_used);
+    assert_eq!(output.search_provider, "source_fallback");
+    assert_eq!(output.fallback_reason, Some("deepseek_timeout".to_string()));
+    // Degraded-path text names the selected provider, never Grok.
+    assert!(output.content.contains("DeepSeek"), "{}", output.content);
+    assert!(!output.content.contains("Grok"), "{}", output.content);
+    // Source Provider fallback labels are unchanged.
+    assert!(output
+        .sources
+        .iter()
+        .all(|source| source.provider == "tavily_fallback"));
 }
 
 #[tokio::test]

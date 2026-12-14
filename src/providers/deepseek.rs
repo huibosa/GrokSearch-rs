@@ -33,12 +33,7 @@ impl DeepSeekProvider {
         model: impl Into<String>,
         timeout: Duration,
     ) -> Self {
-        let mut provider = Self::with_client(
-            build_client(timeout),
-            api_url,
-            api_key,
-            model,
-        );
+        let mut provider = Self::with_client(build_client(timeout), api_url, api_key, model);
         provider.timeout = timeout;
         provider
     }

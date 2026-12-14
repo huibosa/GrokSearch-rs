@@ -1,6 +1,8 @@
 use std::fs;
 
-use grok_search_rs::config::{self, AuthMode, Config, ConfigFileState, InitOutcome, Transport};
+use grok_search_rs::config::{
+    self, AiProviderKind, AuthMode, Config, ConfigFileState, InitOutcome,
+};
 use tempfile::tempdir;
 
 #[test]
@@ -40,7 +42,8 @@ fn config_reads_oauth_auth_mode_from_env() {
     let cfg = Config::from_env_map([("GROK_SEARCH_AUTH_MODE", "oauth")]);
 
     assert_eq!(cfg.grok_auth_mode, AuthMode::OAuth);
-    assert_eq!(cfg.transport, Transport::Responses);
+    // OAuth is a Grok credential concern; it never selects the provider.
+    assert_eq!(cfg.ai_provider, AiProviderKind::Deepseek);
 }
 
 #[test]
@@ -51,15 +54,160 @@ fn unknown_auth_mode_falls_back_to_api_key() {
 }
 
 #[test]
-fn oauth_transport_wins_over_openai_compatible_config() {
-    let cfg = Config::from_env_map([
-        ("GROK_SEARCH_AUTH_MODE", "oauth"),
+fn credentials_never_select_the_ai_search_provider() {
+    // OAuth mode, a Grok key, or a fully-configured OpenAI-compatible gateway
+    // must not change which provider is selected (spec: selection is explicit
+    // and credential-independent; the old inference is gone).
+    let oauth = Config::from_env_map([("GROK_SEARCH_AUTH_MODE", "oauth")]);
+    assert_eq!(oauth.ai_provider, AiProviderKind::Deepseek);
+
+    let grok_key = Config::from_env_map([("GROK_SEARCH_API_KEY", "xai-fake")]);
+    assert_eq!(grok_key.ai_provider, AiProviderKind::Deepseek);
+
+    let compat = Config::from_env_map([
         ("OPENAI_COMPATIBLE_API_URL", "https://example.com/v1"),
         ("OPENAI_COMPATIBLE_API_KEY", "sk-fake"),
     ]);
+    assert_eq!(compat.ai_provider, AiProviderKind::Deepseek);
 
-    assert_eq!(cfg.grok_auth_mode, AuthMode::OAuth);
-    assert_eq!(cfg.transport, Transport::Responses);
+    // An explicit selection survives foreign credentials being present.
+    let grok_selected = Config::from_env_map([
+        ("GROK_SEARCH_AI_PROVIDER", "grok"),
+        ("TOKENHUB_API_KEY", "th-fake"),
+        ("OPENAI_COMPATIBLE_API_URL", "https://example.com/v1"),
+        ("OPENAI_COMPATIBLE_API_KEY", "sk-fake"),
+    ]);
+    assert_eq!(grok_selected.ai_provider, AiProviderKind::Grok);
+}
+
+#[test]
+fn ai_provider_reads_all_explicit_values() {
+    for (value, expected) in [
+        ("deepseek", AiProviderKind::Deepseek),
+        ("grok", AiProviderKind::Grok),
+        ("openai_compatible", AiProviderKind::OpenAiCompatible),
+        (" OpenAi_Compatible ", AiProviderKind::OpenAiCompatible),
+        ("", AiProviderKind::Deepseek),
+    ] {
+        let cfg = Config::from_env_map([("GROK_SEARCH_AI_PROVIDER", value)]);
+        assert_eq!(
+            cfg.ai_provider, expected,
+            "GROK_SEARCH_AI_PROVIDER={value:?}"
+        );
+        assert_eq!(
+            cfg.ai_provider_error, None,
+            "GROK_SEARCH_AI_PROVIDER={value:?}"
+        );
+    }
+}
+
+// A typo must fail loudly instead of silently selecting the default provider.
+#[test]
+fn invalid_ai_provider_value_fails_service_construction() {
+    let cfg = Config::from_env_map([("GROK_SEARCH_AI_PROVIDER", "deepseekg")]);
+    assert_eq!(cfg.ai_provider_error.as_deref(), Some("deepseekg"));
+
+    let error = match grok_search_rs::service::SearchService::new(cfg) {
+        Ok(_) => panic!("an invalid selector must not construct a service"),
+        Err(error) => error,
+    };
+    let message = error.to_string();
+    assert!(message.contains("deepseekg"), "{message}");
+    assert!(
+        message.contains("deepseek, grok, openai_compatible"),
+        "must name the valid values: {message}"
+    );
+}
+
+#[test]
+fn tokenhub_config_defaults_url_and_model() {
+    let cfg = Config::from_env_map([] as [(&str, &str); 0]);
+    assert_eq!(cfg.tokenhub_api_url, "https://tokenhub.tencentmaas.com");
+    assert_eq!(cfg.tokenhub_model, "deepseek/deepseek-flash");
+    assert_eq!(cfg.tokenhub_api_key, None);
+}
+
+#[test]
+fn tokenhub_config_reads_env_and_normalizes_the_base() {
+    for (input, expected) in [
+        (
+            "https://tokenhub-intl.tencentmaas.com",
+            "https://tokenhub-intl.tencentmaas.com",
+        ),
+        (
+            "https://tokenhub-intl.tencentmaas.com/",
+            "https://tokenhub-intl.tencentmaas.com",
+        ),
+        (
+            "https://tokenhub-intl.tencentmaas.com/v1",
+            "https://tokenhub-intl.tencentmaas.com",
+        ),
+        (
+            "https://tokenhub-intl.tencentmaas.com/v1/messages",
+            "https://tokenhub-intl.tencentmaas.com",
+        ),
+    ] {
+        let cfg = Config::from_env_map([("TOKENHUB_API_URL", input)]);
+        assert_eq!(cfg.tokenhub_api_url, expected, "TOKENHUB_API_URL={input}");
+    }
+
+    let cfg = Config::from_env_map([
+        ("TOKENHUB_API_KEY", "th-test-key"),
+        ("TOKENHUB_MODEL", "deepseek/deepseek-pro"),
+    ]);
+    assert_eq!(cfg.tokenhub_api_key.as_deref(), Some("th-test-key"));
+    assert_eq!(cfg.tokenhub_model, "deepseek/deepseek-pro");
+
+    // Blank keys read as absent, exactly like the other provider keys.
+    let blank = Config::from_env_map([("TOKENHUB_API_KEY", "   ")]);
+    assert_eq!(blank.tokenhub_api_key, None);
+}
+
+#[test]
+fn ai_provider_and_tokenhub_config_load_from_toml_with_env_precedence() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    fs::write(
+        &path,
+        r#"
+ai_provider      = "grok"
+tokenhub_api_key = "th-from-file"
+tokenhub_api_url = "https://tokenhub.example"
+tokenhub_model   = "deepseek/from-file"
+"#,
+    )
+    .unwrap();
+
+    let cfg = Config::load_from([("GROK_SEARCH_CONFIG", path.to_string_lossy().to_string())]);
+    assert_eq!(cfg.ai_provider, AiProviderKind::Grok);
+    assert_eq!(cfg.tokenhub_api_key.as_deref(), Some("th-from-file"));
+    assert_eq!(cfg.tokenhub_api_url, "https://tokenhub.example");
+    assert_eq!(cfg.tokenhub_model, "deepseek/from-file");
+
+    let overridden = Config::load_from([
+        ("GROK_SEARCH_CONFIG", path.to_string_lossy().to_string()),
+        ("GROK_SEARCH_AI_PROVIDER", "deepseek".to_string()),
+        ("TOKENHUB_MODEL", "deepseek/deepseek-flash".to_string()),
+    ]);
+    assert_eq!(overridden.ai_provider, AiProviderKind::Deepseek);
+    assert_eq!(overridden.tokenhub_model, "deepseek/deepseek-flash");
+    // Untouched file values survive the env overlay.
+    assert_eq!(overridden.tokenhub_api_key.as_deref(), Some("th-from-file"));
+}
+
+#[test]
+fn tokenhub_key_is_redacted_in_debug_and_diagnostics() {
+    let cfg = Config::from_env_map([("TOKENHUB_API_KEY", "th-secret-value")]);
+    let dbg = format!("{cfg:?}");
+    assert!(!dbg.contains("th-secret-value"), "leaked into Debug: {dbg}");
+    assert!(dbg.contains("tokenhub_api_key: \"set\""), "{dbg}");
+    let diag = cfg.redacted_diagnostics();
+    assert!(
+        !diag.contains("th-secret-value"),
+        "leaked into diagnostics: {diag}"
+    );
+    assert!(diag.contains("tokenhub_api_key=set"), "{diag}");
+    assert!(diag.contains("ai_provider=deepseek"), "{diag}");
 }
 
 #[test]
@@ -388,6 +536,10 @@ fn fresh_template_does_not_override_defaults_or_supply_credentials() {
         "empty template must NOT set grok_api_key (else onboarding guide gets bypassed)"
     );
     assert!(cfg.tavily_api_key.is_none());
+    assert!(cfg.tokenhub_api_key.is_none());
+    assert_eq!(cfg.ai_provider, AiProviderKind::Deepseek);
+    assert_eq!(cfg.tokenhub_api_url, "https://tokenhub.tencentmaas.com");
+    assert_eq!(cfg.tokenhub_model, "deepseek/deepseek-flash");
     assert_eq!(cfg.grok_model, "grok-4.3");
     assert_eq!(cfg.grok_api_url, "https://api.x.ai/v1");
     assert_eq!(cfg.default_extra_sources, 3);
@@ -398,6 +550,23 @@ fn fresh_template_does_not_override_defaults_or_supply_credentials() {
     assert!(!cfg.x_search_enabled);
     assert!(cfg.tavily_enabled);
     assert!(cfg.firecrawl_enabled);
+}
+
+// The template documents the new selector and TokenHub keys so operators can
+// discover them from the scaffold alone.
+#[test]
+fn template_documents_ai_provider_and_tokenhub_keys() {
+    for key in [
+        "ai_provider",
+        "tokenhub_api_key",
+        "tokenhub_api_url",
+        "tokenhub_model",
+    ] {
+        assert!(
+            config::CONFIG_TEMPLATE.contains(key),
+            "template must document {key}"
+        );
+    }
 }
 
 #[test]
