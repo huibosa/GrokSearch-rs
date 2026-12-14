@@ -301,8 +301,9 @@ async fn mcp_post(State(state): State<AppState>, request: axum::extract::Request
     // selection the header is inert — those providers post to their operator-
     // fixed endpoints on the shared client, and a stray gateway header must
     // neither fail nor redirect the request.
-    let service = if gateway.is_some() && config.ai_provider == AiProviderKind::Grok {
-        let url = gateway.as_deref().expect("checked gateway presence");
+    let service = if let (Some(url), AiProviderKind::Grok) =
+        (gateway.as_deref(), config.ai_provider)
+    {
         // Caller gateways must be HTTPS: the request carries the caller's bearer
         // key, so a plaintext http:// gateway (typo/downgrade) would leak it on
         // the wire. (URL-fetch tools still allow http; this is the gateway only.)
