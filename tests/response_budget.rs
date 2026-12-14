@@ -8,7 +8,9 @@
 
 use async_trait::async_trait;
 use grok_search_rs::error::{GrokSearchError, Result};
-use grok_search_rs::model::search::{SearchFilters, SearchRequest, SearchResponse};
+use grok_search_rs::model::search::{
+    SearchEvidence, SearchFilters, SearchRequest, SearchResponse,
+};
 use grok_search_rs::model::source::{FetchedPage, Source};
 use grok_search_rs::model::tool::WebSearchInput;
 use grok_search_rs::service::{AiProvider, SearchService, SourceProvider};
@@ -396,6 +398,11 @@ impl AiProvider for UsedSourcesAiProvider {
                 Source::new("https://grok.example/hit-0", "grok_responses"),
                 Source::new("https://grok.example/hit-1", "grok_responses"),
             ],
+            evidence: SearchEvidence {
+                searched: true,
+                end_turn: true,
+                ..Default::default()
+            },
         })
     }
 }
@@ -549,6 +556,11 @@ impl AiProvider for OverlappingSourcesAiProvider {
                 Source::new("https://grok.example/raw-hit", "grok_responses"),
                 Source::new("https://example.com/source-0", "grok_responses"),
             ],
+            evidence: SearchEvidence {
+                searched: true,
+                end_turn: true,
+                ..Default::default()
+            },
         })
     }
 }
@@ -604,6 +616,11 @@ impl AiProvider for EffortAiProvider {
         Ok(SearchResponse {
             content: "answer".into(),
             sources: vec![Source::new("https://example.com/cited", "grok_responses")],
+            evidence: SearchEvidence {
+                searched: true,
+                end_turn: true,
+                ..Default::default()
+            },
         })
     }
 }

@@ -232,11 +232,13 @@ async fn web_search_model_tool_argument_cannot_override_tokenhub_model() {
     );
 }
 
-// An unverifiable Messages payload (no search action) must fail the provider
-// call rather than return a fake verified answer; redaction keeps the key out
-// of the surfaced error text.
+// A knowledge-only Messages payload (no search action) is transport data,
+// not a verified answer: the provider normalizes it and the structural
+// evidence records that no search happened, so the service-side Verifiable
+// Answer gate can route it to the Source Provider fallback with a truthful
+// reason (ticket #4).
 #[tokio::test]
-async fn wire_rejects_knowledge_only_responses_without_leaking_the_key() {
+async fn wire_normalizes_knowledge_only_responses_as_unsearched() {
     let mut body = happy_response();
     body["content"]
         .as_array_mut()
@@ -249,11 +251,10 @@ async fn wire_rejects_knowledge_only_responses_without_leaking_the_key() {
         "deepseek/deepseek-flash",
         Duration::from_secs(5),
     );
-    let error = provider
-        .search(&sample_request())
-        .await
-        .expect_err("unverifiable responses must fail");
-    assert!(!error.to_string().contains("th-secret-key"), "{error}");
+    let response = provider.search(&sample_request()).await.expect("normalized");
+    assert!(!response.evidence.searched, "{response:?}");
+    assert!(response.evidence.end_turn);
+    assert!(!response.content.is_empty());
     server.join().unwrap();
 }
 

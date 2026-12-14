@@ -1,6 +1,6 @@
 use crate::adapters::sources::dedupe_sources;
-use crate::error::{GrokSearchError, Result};
-use crate::model::search::SearchResponse;
+use crate::error::Result;
+use crate::model::search::{SearchEvidence, SearchResponse};
 use crate::model::source::{is_junk_title, Source};
 use serde_json::Value;
 
@@ -8,19 +8,22 @@ use serde_json::Value;
 /// TokenHub Messages (spec: truthful provenance).
 const PROVIDER_LABEL: &str = "deepseek_oem";
 
-/// Parse a non-streaming TokenHub Messages response.
+/// Parse a non-streaming TokenHub Messages response into a normalized
+/// [`SearchResponse`] carrying structural search evidence and completion
+/// status.
 ///
-/// The Verifiable Answer gate (spec): a response counts only when it carries
-/// an actual `server_tool_use` action named `web_search` with a nonempty
-/// `input.query`, ends with `stop_reason: "end_turn"`, has substantive
-/// nonempty answer text, and at least one valid native source. Anything else
-/// is an error, never a verified answer: model-triggered retrieval cannot be
-/// forced, so an HTTP-200 response may just as well be model knowledge or
-/// planning narration.
+/// This adapter normalizes; it does not judge. Model-triggered retrieval
+/// cannot be forced, so an HTTP-200 Messages response may be a knowledge-only
+/// answer, planning narration, or an incomplete response ending at another
+/// tool call — every such shape is returned as data with truthful evidence,
+/// and the Verifiable Answer gate in the service decides whether it counts.
+/// Only responses that are not Messages payloads at all are errors.
 pub fn parse_deepseek_messages(raw: &Value) -> Result<SearchResponse> {
     let mut text_parts: Vec<String> = Vec::new();
     let mut sources: Vec<Source> = Vec::new();
     let mut searched = false;
+    let mut saw_error_result = false;
+    let mut saw_successful_result = false;
 
     if let Some(blocks) = raw.get("content").and_then(Value::as_array) {
         for block in blocks {
@@ -53,7 +56,12 @@ pub fn parse_deepseek_messages(raw: &Value) -> Result<SearchResponse> {
                     }
                 }
                 Some("web_search_tool_result") => {
-                    collect_search_results(block.get("content"), &mut sources);
+                    collect_search_results(
+                        block.get("content"),
+                        &mut sources,
+                        &mut saw_error_result,
+                        &mut saw_successful_result,
+                    );
                 }
                 _ => {}
             }
@@ -63,32 +71,18 @@ pub fn parse_deepseek_messages(raw: &Value) -> Result<SearchResponse> {
     let content = text_parts.join("\n").trim().to_string();
     dedupe_sources(&mut sources);
 
-    if !searched {
-        return Err(GrokSearchError::Parse(
-            "DeepSeek Messages response contained no web_search action".to_string(),
-        ));
-    }
-    if raw.get("stop_reason").and_then(Value::as_str) != Some("end_turn") {
-        let stop = raw
-            .get("stop_reason")
-            .and_then(Value::as_str)
-            .unwrap_or("missing");
-        return Err(GrokSearchError::Parse(format!(
-            "DeepSeek Messages response ended with stop_reason \"{stop}\", not \"end_turn\""
-        )));
-    }
-    if content.is_empty() {
-        return Err(GrokSearchError::Parse(
-            "DeepSeek Messages response contained no answer text".to_string(),
-        ));
-    }
-    if sources.is_empty() {
-        return Err(GrokSearchError::Parse(
-            "DeepSeek Messages response contained no valid web search sources".to_string(),
-        ));
-    }
-
-    Ok(SearchResponse { content, sources })
+    Ok(SearchResponse {
+        content,
+        sources,
+        evidence: SearchEvidence {
+            searched,
+            // Every observed search operation failed: at least one error and
+            // no successful result payload (partial failures do not count —
+            // any successful result keeps this false).
+            search_failed: saw_error_result && !saw_successful_result,
+            end_turn: raw.get("stop_reason").and_then(Value::as_str) == Some("end_turn"),
+        },
+    })
 }
 
 /// Collect sources from a `web_search_tool_result` payload: an array of
@@ -96,7 +90,12 @@ pub fn parse_deepseek_messages(raw: &Value) -> Result<SearchResponse> {
 /// Failed operations (`web_search_tool_result_error`) contribute nothing.
 /// `encrypted_content` and signatures are opaque provider internals and are
 /// never copied into any Source field.
-fn collect_search_results(value: Option<&Value>, sources: &mut Vec<Source>) {
+fn collect_search_results(
+    value: Option<&Value>,
+    sources: &mut Vec<Source>,
+    saw_error_result: &mut bool,
+    saw_successful_result: &mut bool,
+) {
     let Some(value) = value else { return };
     let items = match value {
         Value::Array(items) => items.as_slice(),
@@ -104,31 +103,39 @@ fn collect_search_results(value: Option<&Value>, sources: &mut Vec<Source>) {
         _ => return,
     };
     for item in items {
-        if item.get("type").and_then(Value::as_str) != Some("web_search_result") {
-            continue;
+        match item.get("type").and_then(Value::as_str) {
+            Some("web_search_result") => {
+                *saw_successful_result = true;
+                collect_search_result(item, sources);
+            }
+            Some("web_search_tool_result_error") => *saw_error_result = true,
+            _ => {}
         }
-        let Some(url) = item.get("url").and_then(Value::as_str) else {
-            continue;
-        };
-        if !is_valid_web_url(url) {
-            continue;
-        }
-        let mut source = Source::new(url.trim(), PROVIDER_LABEL);
-        if let Some(title) = item
-            .get("title")
-            .and_then(Value::as_str)
-            .filter(|title| !is_junk_title(title))
-        {
-            source = source.with_title(title);
-        }
-        if let Some(snippet) = item.get("snippet").and_then(Value::as_str) {
-            source = source.with_description(snippet);
-        }
-        if let Some(page_age) = item.get("page_age").and_then(Value::as_str) {
-            source = source.with_published_date(page_age);
-        }
-        sources.push(source);
     }
+}
+
+fn collect_search_result(item: &Value, sources: &mut Vec<Source>) {
+    let Some(url) = item.get("url").and_then(Value::as_str) else {
+        return;
+    };
+    if !is_valid_web_url(url) {
+        return;
+    }
+    let mut source = Source::new(url.trim(), PROVIDER_LABEL);
+    if let Some(title) = item
+        .get("title")
+        .and_then(Value::as_str)
+        .filter(|title| !is_junk_title(title))
+    {
+        source = source.with_title(title);
+    }
+    if let Some(snippet) = item.get("snippet").and_then(Value::as_str) {
+        source = source.with_description(snippet);
+    }
+    if let Some(page_age) = item.get("page_age").and_then(Value::as_str) {
+        source = source.with_published_date(page_age);
+    }
+    sources.push(source);
 }
 
 /// DeepSeek citations must be usable HTTP(S) URLs with a real host; malformed

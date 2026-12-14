@@ -235,68 +235,130 @@ fn invalid_citation_urls_are_rejected_but_valid_ones_kept() {
     assert!(!urls.contains(&"not a url"));
 }
 
-// ── Verifiable Answer gate: only complete, actually-searched answers ─────
+// ── Structural evidence: normalization feeds the service-side gate ────────
+//
+// The adapter normalizes every well-shaped Messages payload into a
+// SearchResponse and records what the response structurally proves; the
+// Verifiable Answer gate itself lives in the service (ticket #4), so each
+// unverifiable shape arrives there as data with a truthful reason.
+
+use grok_search_rs::model::search::SearchEvidence;
+
+#[test]
+fn happy_path_reports_searched_end_turn_evidence() {
+    let resp = parse_deepseek_messages(&happy_response()).expect("normalized answer");
+    assert_eq!(
+        resp.evidence,
+        SearchEvidence {
+            searched: true,
+            search_failed: false,
+            end_turn: true
+        }
+    );
+}
 
 // A knowledge-only HTTP-200 answer (no search action) must not be presented
-// as a verified web-search answer, even with text and sources.
+// as a verified web-search answer: it normalizes as *unsearched* evidence so
+// the service routes it to the Source Provider fallback (deepseek_no_search).
 #[test]
-fn knowledge_only_answer_without_search_action_is_rejected() {
+fn knowledge_only_answer_normalizes_as_unsearched() {
     let mut raw = happy_response();
     raw["content"]
         .as_array_mut()
         .unwrap()
         .retain(|block| block["type"] != "server_tool_use");
-    let err = parse_deepseek_messages(&raw).expect_err("no search action must not verify");
-    assert!(err.to_string().contains("web_search"), "{err}");
+    let resp = parse_deepseek_messages(&raw).expect("normalized, not rejected");
+    assert!(!resp.evidence.searched);
+    assert!(resp.evidence.end_turn);
+    assert!(!resp.content.is_empty());
 }
 
-// Planning-only narration ("I'll search") ending at a tool call is incomplete.
+// Planning-only narration ("I'll search for that") with no search action.
 #[test]
-fn stop_reason_tool_use_is_rejected_even_with_sources() {
+fn planning_only_narration_normalizes_as_unsearched() {
+    let raw = json!({
+        "id": "msg_plan", "type": "message", "role": "assistant",
+        "model": "deepseek/deepseek-flash",
+        "content": [
+            { "type": "thinking", "thinking": "I should search.", "signature": "sig" },
+            { "type": "text", "text": "I'll look that up on the web." }
+        ],
+        "stop_reason": "end_turn"
+    });
+    let resp = parse_deepseek_messages(&raw).expect("normalized, not rejected");
+    assert_eq!(
+        resp.evidence,
+        SearchEvidence {
+            searched: false,
+            search_failed: false,
+            end_turn: true
+        }
+    );
+    assert_eq!(resp.content, "I'll look that up on the web.");
+    assert!(resp.sources.is_empty());
+}
+
+// An incomplete response that ends at another tool call is not a Verifiable
+// Answer even when a search action and sources exist (spec #2); the evidence
+// records the missing end_turn so the service can reject it as incomplete.
+#[test]
+fn stop_reason_tool_use_reports_not_end_turn() {
     let mut raw = happy_response();
     raw["stop_reason"] = json!("tool_use");
-    let err = parse_deepseek_messages(&raw).expect_err("tool_use must not verify");
-    assert!(err.to_string().contains("tool_use"), "{err}");
+    let resp = parse_deepseek_messages(&raw).expect("normalized, not rejected");
+    assert!(resp.evidence.searched);
+    assert!(!resp.evidence.end_turn);
+    assert!(!resp.sources.is_empty(), "sources still normalize as data");
 }
 
 #[test]
-fn empty_answer_text_is_rejected() {
+fn empty_answer_text_normalizes_with_search_evidence() {
     let mut raw = happy_response();
     for block in raw["content"].as_array_mut().unwrap() {
         if block["type"] == "text" {
             block["text"] = json!("   ");
         }
     }
-    let err = parse_deepseek_messages(&raw).expect_err("empty text must not verify");
-    assert!(err.to_string().contains("text"), "{err}");
-}
-
-#[test]
-fn answers_without_valid_sources_are_rejected() {
-    let mut raw = happy_response();
-    raw["content"][2]["content"] = json!([
-        { "type": "web_search_result", "url": "not a url", "title": "junk" }
-    ]);
-    let err = parse_deepseek_messages(&raw).expect_err("no valid sources must not verify");
-    assert!(err.to_string().contains("source"), "{err}");
+    let resp = parse_deepseek_messages(&raw).expect("normalized, not rejected");
+    assert!(resp.evidence.searched);
+    assert!(resp.evidence.end_turn);
+    assert!(resp.content.is_empty());
+    assert!(!resp.sources.is_empty());
 }
 
 // A search action without a query is not evidence of an actual search.
 #[test]
-fn server_tool_use_with_empty_query_is_rejected() {
+fn server_tool_use_with_empty_query_is_not_search_evidence() {
     let mut raw = happy_response();
     raw["content"][1]["input"]["query"] = json!("   ");
-    let err = parse_deepseek_messages(&raw).expect_err("empty query must not verify");
-    assert!(err.to_string().contains("web_search"), "{err}");
+    let resp = parse_deepseek_messages(&raw).expect("normalized, not rejected");
+    assert!(!resp.evidence.searched);
 }
 
-// Failed search operations contribute no sources; with none left, the gate
-// rejects (partial-failure tolerance is #4's refinement of this baseline).
+// Malformed result URLs are rejected (never consume source budgets); the
+// search still happened, so evidence stays searched with the surviving source.
 #[test]
-fn failed_search_results_contribute_no_sources() {
+fn answers_without_valid_sources_report_searched_evidence() {
+    let mut raw = happy_response();
+    raw["content"][2]["content"] = json!([
+        { "type": "web_search_result", "url": "not a url", "title": "junk" }
+    ]);
+    let resp = parse_deepseek_messages(&raw).expect("normalized, not rejected");
+    assert!(resp.evidence.searched);
+    assert!(resp.evidence.end_turn);
+    assert!(resp.sources.is_empty());
+}
+
+// Failed search operations contribute no sources; every operation failing is
+// recorded as search_failed so the service can name it distinctly.
+#[test]
+fn failed_search_results_contribute_no_sources_and_flag_search_failed() {
     let mut raw = happy_response();
     raw["content"][2]["content"] = json!([
         { "type": "web_search_tool_result_error", "error_code": "max_uses_exceeded" }
     ]);
-    assert!(parse_deepseek_messages(&raw).is_err());
+    let resp = parse_deepseek_messages(&raw).expect("normalized, not rejected");
+    assert!(resp.evidence.searched);
+    assert!(resp.evidence.search_failed);
+    assert!(resp.sources.is_empty());
 }

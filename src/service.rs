@@ -9,7 +9,8 @@ use crate::config::{AiProviderKind, AuthMode, Config};
 use crate::credentials::{OAuthCredential, StaticApiKeyCredential};
 use crate::error::{GrokSearchError, Result};
 use crate::model::search::{
-    ContentBlock, SearchFilters, SearchMessage, SearchRequest, SearchResponse, SearchTool,
+    ContentBlock, SearchEvidence, SearchFilters, SearchMessage, SearchRequest, SearchResponse,
+    SearchTool,
 };
 use crate::model::source::{is_junk_title, merge_sources, FetchedPage, Source};
 use crate::model::tool::{GetSourcesOutput, WebFetchOutput, WebSearchInput, WebSearchOutput};
@@ -917,6 +918,7 @@ impl SearchService {
                         SearchResponse {
                             content: String::new(),
                             sources: Vec::new(),
+                            evidence: SearchEvidence::default(),
                         },
                         raw,
                         &reason,
@@ -3152,6 +3154,11 @@ impl AiProvider for FakeAiProvider {
             sources: vec![
                 Source::new("https://openai.com/news", "grok_responses").with_title("OpenAI News")
             ],
+            evidence: SearchEvidence {
+                searched: true,
+                end_turn: true,
+                ..Default::default()
+            },
         })
     }
 }

@@ -1,6 +1,8 @@
 use async_trait::async_trait;
 use grok_search_rs::error::{GrokSearchError, Result};
-use grok_search_rs::model::search::{SearchFilters, SearchRequest, SearchResponse};
+use grok_search_rs::model::search::{
+    SearchEvidence, SearchFilters, SearchRequest, SearchResponse,
+};
 use grok_search_rs::model::source::{FetchedPage, Source};
 use grok_search_rs::model::tool::WebSearchInput;
 use grok_search_rs::service::{AiProvider, SearchService, SourceProvider};
@@ -106,6 +108,7 @@ impl AiProvider for EmptySourcesAiProvider {
         Ok(SearchResponse {
             content: "This answer has no verifiable sources.".to_string(),
             sources: Vec::new(),
+            evidence: SearchEvidence::default(),
         })
     }
 }
@@ -227,6 +230,7 @@ impl AiProvider for CompatAnswerAiProvider {
                 "https://example.com/compat-native",
                 "openai_compatible",
             )],
+            evidence: SearchEvidence::default(),
         })
     }
 }
@@ -352,6 +356,13 @@ impl AiProvider for FakeDeepSeekAiProvider {
             content: "DeepSeek answered with verified sources.".to_string(),
             sources: vec![Source::new("https://docs.example/deepseek", "deepseek_oem")
                 .with_title("DeepSeek docs")],
+            // A structurally complete, actually-searched response: the shape
+            // the DeepSeek Verifiable Answer gate requires.
+            evidence: SearchEvidence {
+                searched: true,
+                end_turn: true,
+                ..Default::default()
+            },
         })
     }
 }
@@ -699,6 +710,7 @@ impl AiProvider for MetadataOnlyAiProvider {
                 "https://grok.example/cited".to_string(),
                 "grok_responses",
             )],
+            evidence: SearchEvidence::default(),
         })
     }
 }
@@ -1466,6 +1478,11 @@ impl AiProvider for VerifiableAiProvider {
         Ok(SearchResponse {
             content: "verified answer".to_string(),
             sources: vec![Source::new("https://primary.example/a", "grok_responses")],
+            evidence: SearchEvidence {
+                searched: true,
+                end_turn: true,
+                ..Default::default()
+            },
         })
     }
 }
