@@ -128,7 +128,10 @@ fn blank_grok_key_reads_as_absent_and_fails_selected_grok_construction() {
             ("GROK_SEARCH_AI_PROVIDER", "grok"),
             ("GROK_SEARCH_API_KEY", raw),
         ]);
-        assert_eq!(cfg.grok_api_key, None, "raw value {raw:?} must read as absent");
+        assert_eq!(
+            cfg.grok_api_key, None,
+            "raw value {raw:?} must read as absent"
+        );
 
         let error = grok_search_rs::service::SearchService::new(cfg)
             .err()
@@ -154,11 +157,7 @@ fn blank_grok_key_reads_as_absent_and_fails_selected_grok_construction() {
     let error = grok_search_rs::service::SearchService::new(deepseek)
         .err()
         .expect("deepseek without a TokenHub key must still fail");
-    assert!(
-        error.to_string().contains("TOKENHUB_API_KEY"),
-        "{}",
-        error
-    );
+    assert!(error.to_string().contains("TOKENHUB_API_KEY"), "{}", error);
 }
 
 #[test]
@@ -223,7 +222,10 @@ fn tokenhub_key_is_masked_in_debug_and_diagnostics() {
             !diagnostics.contains("th-secret-value"),
             "leaked into diagnostics: {diagnostics}"
         );
-        assert!(diagnostics.contains("tokenhub_api_key=set"), "{diagnostics}");
+        assert!(
+            diagnostics.contains("tokenhub_api_key=set"),
+            "{diagnostics}"
+        );
         assert!(diagnostics.contains(selector), "{diagnostics}");
     }
 

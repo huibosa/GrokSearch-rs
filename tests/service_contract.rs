@@ -51,9 +51,12 @@ fn stdio_startup_validates_the_selector_before_the_onboarding_path() {
         // No TokenHub key either: both decisions are in play, and the
         // selector error must win.
     ]);
-    let error = grok_search_rs::service::stdio_startup(&cfg)
-        .err()
-        .expect("an invalid selector must fail startup before onboarding");
+    let error = match grok_search_rs::service::stdio_startup(&cfg) {
+        Ok(action) => {
+            panic!("an invalid selector must fail startup before onboarding, got {action:?}")
+        }
+        Err(error) => error,
+    };
     let message = error.to_string();
     assert!(message.contains("GROK_SEARCH_AI_PROVIDER"), "{message}");
     assert!(
