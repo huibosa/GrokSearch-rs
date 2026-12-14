@@ -251,7 +251,10 @@ async fn wire_normalizes_knowledge_only_responses_as_unsearched() {
         "deepseek/deepseek-flash",
         Duration::from_secs(5),
     );
-    let response = provider.search(&sample_request()).await.expect("normalized");
+    let response = provider
+        .search(&sample_request())
+        .await
+        .expect("normalized");
     assert!(!response.evidence.searched, "{response:?}");
     assert!(response.evidence.end_turn);
     assert!(!response.content.is_empty());
@@ -391,10 +394,7 @@ impl SourceProvider for FixedSourceProvider {
     }
 }
 
-fn deepseek_service_over_gateway(
-    url: &str,
-    extra_env: &[(&str, &str)],
-) -> SearchService {
+fn deepseek_service_over_gateway(url: &str, extra_env: &[(&str, &str)]) -> SearchService {
     SearchService::fake_custom(
         Some(Arc::new(DeepSeekProvider::new(
             url.to_string(),
@@ -406,7 +406,10 @@ fn deepseek_service_over_gateway(
         None,
         {
             let mut vars: Vec<(String, String)> = vec![
-                ("GROK_SEARCH_AI_PROVIDER".to_string(), "deepseek".to_string()),
+                (
+                    "GROK_SEARCH_AI_PROVIDER".to_string(),
+                    "deepseek".to_string(),
+                ),
                 ("TOKENHUB_API_KEY".to_string(), "fake-tokenhub".to_string()),
             ];
             vars.extend(
@@ -479,7 +482,10 @@ async fn web_search_accepts_partial_search_failure_with_cited_evidence() {
                 "https://cloud.tencent.com/document/product/1823/135874",
                 Some("cited")
             ),
-            ("https://www.tencentcloud.com/document/product/1300/80633", None),
+            (
+                "https://www.tencentcloud.com/document/product/1300/80633",
+                None
+            ),
         ]
     );
     assert!(output
@@ -504,8 +510,7 @@ async fn web_search_routes_knowledge_only_answers_to_source_fallback() {
     ))
     .expect("fixture parses");
     let (url, server) = gateway(vec![(200, body)]);
-    let service =
-        deepseek_service_over_gateway(&url, &[("GROK_SEARCH_FALLBACK_SOURCES", "3")]);
+    let service = deepseek_service_over_gateway(&url, &[("GROK_SEARCH_FALLBACK_SOURCES", "3")]);
 
     let output = service
         .web_search(WebSearchInput {

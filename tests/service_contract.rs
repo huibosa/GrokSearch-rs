@@ -1,8 +1,6 @@
 use async_trait::async_trait;
 use grok_search_rs::error::{GrokSearchError, Result};
-use grok_search_rs::model::search::{
-    SearchEvidence, SearchFilters, SearchRequest, SearchResponse,
-};
+use grok_search_rs::model::search::{SearchEvidence, SearchFilters, SearchRequest, SearchResponse};
 use grok_search_rs::model::source::{FetchedPage, Source};
 use grok_search_rs::model::tool::WebSearchInput;
 use grok_search_rs::service::{AiProvider, SearchService, SourceProvider};
@@ -606,8 +604,16 @@ async fn deepseek_unverifiable_shapes_use_source_fallback_with_distinct_reasons(
             Some(expected_reason),
             "{label}"
         );
-        assert!(!output.content.contains("Grok"), "{label}: {}", output.content);
-        assert!(output.content.contains("DeepSeek"), "{label}: {}", output.content);
+        assert!(
+            !output.content.contains("Grok"),
+            "{label}: {}",
+            output.content
+        );
+        assert!(
+            output.content.contains("DeepSeek"),
+            "{label}: {}",
+            output.content
+        );
         // Unchanged Source Provider fallback labels and budgets: the source
         // chain serves the degraded path (tavily_fallback), and any native
         // sources the response carried keep their deepseek_oem label exactly
@@ -672,7 +678,8 @@ async fn deepseek_verifiable_shape_returns_success_without_fallback() {
 // provider failure.
 #[tokio::test]
 async fn deepseek_error_kinds_map_to_provider_prefixed_reasons() {
-    let cases: Vec<(fn() -> GrokSearchError, &str)> = vec![
+    type ErrorCase = (fn() -> GrokSearchError, &'static str);
+    let cases: Vec<ErrorCase> = vec![
         (
             || {
                 GrokSearchError::Provider(
@@ -713,7 +720,10 @@ async fn deepseek_error_kinds_map_to_provider_prefixed_reasons() {
             Some(expected_reason),
             "{expected_reason}"
         );
-        assert_eq!(output.search_provider, "source_fallback", "{expected_reason}");
+        assert_eq!(
+            output.search_provider, "source_fallback",
+            "{expected_reason}"
+        );
         assert!(
             output.content.contains("DeepSeek"),
             "{expected_reason}: {}",

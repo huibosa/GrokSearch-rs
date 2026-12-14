@@ -8,9 +8,7 @@
 
 use async_trait::async_trait;
 use grok_search_rs::error::{GrokSearchError, Result};
-use grok_search_rs::model::search::{
-    SearchEvidence, SearchFilters, SearchRequest, SearchResponse,
-};
+use grok_search_rs::model::search::{SearchEvidence, SearchFilters, SearchRequest, SearchResponse};
 use grok_search_rs::model::source::{FetchedPage, Source};
 use grok_search_rs::model::tool::WebSearchInput;
 use grok_search_rs::service::{AiProvider, SearchService, SourceProvider};

@@ -99,7 +99,9 @@ pub fn parse_chat_completions(raw: &Value) -> Result<SearchResponse> {
         evidence: SearchEvidence {
             searched: false,
             search_failed: false,
-            end_turn: raw.pointer("/choices/0/finish_reason").and_then(Value::as_str)
+            end_turn: raw
+                .pointer("/choices/0/finish_reason")
+                .and_then(Value::as_str)
                 == Some("stop"),
         },
     })

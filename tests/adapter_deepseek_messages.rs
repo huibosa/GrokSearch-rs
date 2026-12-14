@@ -427,8 +427,8 @@ fn non_message_body_is_a_parse_failure() {
             "delta": { "stop_reason": "end_turn" }
         }),
     ] {
-        let err = parse_deepseek_messages(&raw)
-            .expect_err("a non-message body is not a search response");
+        let err =
+            parse_deepseek_messages(&raw).expect_err("a non-message body is not a search response");
         assert!(
             matches!(err, grok_search_rs::error::GrokSearchError::Parse(_)),
             "expected a parse failure, got: {err}"
@@ -468,7 +468,10 @@ fn trailing_numeric_citation_fragments_are_removed() {
     ]);
     let resp = parse_deepseek_messages(&raw).expect("normalized answer");
     let urls: Vec<_> = resp.sources.iter().map(|s| s.url.as_str()).collect();
-    assert_eq!(urls, vec!["https://example.com/base", "https://example.com/other"]);
+    assert_eq!(
+        urls,
+        vec!["https://example.com/base", "https://example.com/other"]
+    );
 }
 
 #[test]
@@ -479,7 +482,10 @@ fn repeated_numeric_fragments_are_all_removed() {
     ]);
     let resp = parse_deepseek_messages(&raw).expect("normalized answer");
     let urls: Vec<_> = resp.sources.iter().map(|s| s.url.as_str()).collect();
-    assert_eq!(urls, vec!["https://example.com/base", "https://example.com/other"]);
+    assert_eq!(
+        urls,
+        vec!["https://example.com/base", "https://example.com/other"]
+    );
 }
 
 #[test]
@@ -569,11 +575,7 @@ fn answer_urls_label_matching_results_cited_and_rank_them_first() {
     });
     let resp = parse_deepseek_messages(&raw).expect("normalized answer");
     // Cited (in answer order) lead; the un-cited hit stays raw and unlabelled.
-    let evidence: Vec<_> = resp
-        .sources
-        .iter()
-        .map(|s| s.evidence.as_deref())
-        .collect();
+    let evidence: Vec<_> = resp.sources.iter().map(|s| s.evidence.as_deref()).collect();
     assert_eq!(evidence, vec![Some("cited"), Some("cited"), None]);
     // Answer-text order decides cited ranking: other#2 appears first.
     assert_eq!(resp.sources[0].url, "https://example.com/other");
