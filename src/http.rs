@@ -2,14 +2,20 @@
 //!
 //! Exposes the same MCP tools as the stdio transport over a single
 //! `POST /mcp` endpoint, but multi-tenant: the server process holds **no**
-//! credentials. Each request carries the caller's own API keys in headers
-//! (`X-Grok-Api-Key` / `X-Tavily-Api-Key` / `X-Firecrawl-Api-Key` /
-//! `X-Tinyfish-Api-Key` / `X-Exa-Api-Key` / `X-GitHub-Token`); a
-//! fully-credentialed [`SearchService`] is built per
-//! request via [`SearchService::for_request`], reusing one shared HTTP client
-//! and one process-wide source cache (so `get_sources` continuation still
-//! works across requests). The whole module is gated behind the `http` feature
-//! so the default stdio build never links axum.
+//! credentials. Each request selects its AI Search Provider
+//! (`X-Grok-AI-Provider`; absent -> the operator default) and carries the
+//! caller's own API keys in headers (`X-Grok-Api-Key` /
+//! `X-TokenHub-Api-Key` / `X-Openai-Compatible-Api-Key` /
+//! `X-Tavily-Api-Key` / `X-Firecrawl-Api-Key` / `X-Tinyfish-Api-Key` /
+//! `X-Exa-Api-Key` / `X-GitHub-Token`); a fully-credentialed
+//! [`SearchService`] is built per request via [`SearchService::for_request`],
+//! reusing one shared HTTP client and one process-wide source cache (so
+//! `get_sources` continuation still works across requests — partitioned by the
+//! selected provider and the caller's effective credential/endpoint). TokenHub
+//! and OpenAI-compatible endpoints/models stay operator-fixed: no request
+//! header can redirect a credentialed AI request to a caller-chosen host. The
+//! whole module is gated behind the `http` feature so the default stdio build
+//! never links axum.
 //!
 //! TLS terminates upstream (Caddy); this server binds loopback only.
 
@@ -28,7 +34,7 @@ use serde_json::Value;
 use tokio::sync::{Mutex, Semaphore};
 
 use crate::cache::SourceCache;
-use crate::config::Config;
+use crate::config::{AiProviderKind, Config};
 use crate::error::GrokSearchError;
 use crate::mcp::{error_response, handle_message};
 use crate::service::SearchService;
@@ -133,8 +139,13 @@ pub async fn run_http(base_env: HashMap<String, String>, bind: SocketAddr) -> an
     // Fail before binding on a bad GROK_SEARCH_SOURCE_PROVIDERS: the chain is
     // operator-fixed (never a request header), and deferring the error to
     // per-request service construction would leave a listener up that rejects
-    // every call.
+    // every call. Same reasoning for an invalid operator provider selector.
     crate::service::validate_source_providers(&operator_cfg)?;
+    if let Some(raw) = &operator_cfg.ai_provider_invalid {
+        return Err(anyhow::anyhow!(
+            "invalid GROK_SEARCH_AI_PROVIDER \"{raw}\": must be one of \"deepseek\", \"grok\", or \"openai_compatible\""
+        ));
+    }
     // Restricted client: rejects redirects to non-public IP-literal targets.
     let http_client = crate::providers::http::build_restricted_client(operator_cfg.timeout);
     let cache = Arc::new(Mutex::new(SourceCache::new(operator_cfg.cache_size)));
@@ -253,6 +264,21 @@ async fn mcp_post(State(state): State<AppState>, request: axum::extract::Request
     let gateway = resolve_gateway(&headers);
     let config = request_config(&state.base_env, &headers, gateway.as_deref());
 
+    // An invalid provider selection is a direct request error: the caller's
+    // own header value (the operator selector is validated at startup), so a
+    // typo'd X-Grok-AI-Provider is rejected as invalid params (-32602), never
+    // silently served with the operator default.
+    if let Some(raw) = &config.ai_provider_invalid {
+        return json_rpc_error(
+            StatusCode::BAD_REQUEST,
+            id.clone(),
+            -32602,
+            format!(
+                "X-Grok-AI-Provider \"{raw}\" is invalid: must be one of \"deepseek\", \"grok\", or \"openai_compatible\""
+            ),
+        );
+    }
+
     // Build with the shared client FIRST so a missing/invalid key fails fast
     // (401) BEFORE any gateway DNS: an unauthenticated request must never reach
     // the resolver, else a bogus/slow `X-Grok-Base-Url` host would hold a
@@ -271,8 +297,12 @@ async fn mcp_post(State(state): State<AppState>, request: axum::extract::Request
     // host is SSRF-validated AND the outbound connection is PINNED to the
     // validated public IPs, so reqwest cannot re-resolve the hostname to an
     // internal / metadata address between the check and the request
-    // (DNS-rebinding SSRF).
-    let service = if let Some(url) = gateway.as_deref() {
+    // (DNS-rebinding SSRF). Grok-only knob: under DeepSeek or OpenAI-compatible
+    // selection the header is inert — those providers post to their operator-
+    // fixed endpoints on the shared client, and a stray gateway header must
+    // neither fail nor redirect the request.
+    let service = if gateway.is_some() && config.ai_provider == AiProviderKind::Grok {
+        let url = gateway.as_deref().expect("checked gateway presence");
         // Caller gateways must be HTTPS: the request carries the caller's bearer
         // key, so a plaintext http:// gateway (typo/downgrade) would leak it on
         // the wire. (URL-fetch tools still allow http; this is the gateway only.)
