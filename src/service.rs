@@ -435,6 +435,63 @@ struct ProviderSet {
     source_router: Arc<crate::sources::SourceRouter>,
 }
 
+/// Validate the explicit AI Search Provider selector. An invalid selector is
+/// a configuration error, not a silent default: the operator's typo must fail
+/// closed instead of picking a provider they never asked for. Single source of
+/// that error for both [`stdio_startup`] and provider assembly (the stdio and
+/// per-request paths through [`SearchService::new`] / [`SearchService::for_request`]).
+pub fn validate_ai_provider_selector(config: &Config) -> Result<()> {
+    if let Some(raw) = &config.ai_provider_invalid {
+        return Err(GrokSearchError::InvalidConfig(format!(
+            "GROK_SEARCH_AI_PROVIDER must be one of \"deepseek\", \"grok\", or \"openai_compatible\"; got \"{raw}\""
+        )));
+    }
+    Ok(())
+}
+
+/// What interactive stdio startup does with a loaded [`Config`], decided
+/// before any service construction. Ordering is the contract: the selector is
+/// validated first, so an invalid `GROK_SEARCH_AI_PROVIDER` surfaces its
+/// configuration error even when the selected provider's key is also missing —
+/// previously the interactive path printed the onboarding guide and exited
+/// successfully without ever reporting the typo.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StdioStartup {
+    /// The selected provider's credential is missing. The binary prints the
+    /// friendly onboarding guide when stdin is a TTY; non-interactive callers
+    /// fall through to construction, which fails closed naming the key.
+    MissingSelectedKey,
+    /// Configuration is complete enough to construct the service.
+    Serve,
+}
+
+/// Decide interactive stdio startup for `config`. The binary calls this before
+/// the onboarding guide and service construction so both decisions happen
+/// exactly once, in this order: selector first, selected-provider key second.
+pub fn stdio_startup(config: &Config) -> Result<StdioStartup> {
+    validate_ai_provider_selector(config)?;
+    if selected_provider_key_missing(config) {
+        Ok(StdioStartup::MissingSelectedKey)
+    } else {
+        Ok(StdioStartup::Serve)
+    }
+}
+
+/// Whether the SELECTED AI Search Provider's credential is missing. Only that
+/// matters for the interactive onboarding guide: unselected providers' keys
+/// are never required.
+fn selected_provider_key_missing(config: &Config) -> bool {
+    match config.ai_provider {
+        AiProviderKind::Deepseek => config.tokenhub_api_key.is_none(),
+        AiProviderKind::Grok => {
+            config.grok_auth_mode == AuthMode::ApiKey && config.grok_api_key.is_none()
+        }
+        AiProviderKind::OpenAiCompatible => {
+            config.openai_compatible_api_key.is_none() || config.openai_compatible_api_url.is_none()
+        }
+    }
+}
+
 /// Build the credential-bearing providers for a given `config`, reusing the
 /// caller-supplied shared `http` client. Extracted verbatim from the original
 /// `SearchService::new` body so both the process-wide (stdio) and per-request
@@ -454,16 +511,11 @@ fn build_providers_with_grok(
     http: &reqwest::Client,
     grok_http: &reqwest::Client,
 ) -> Result<ProviderSet> {
-    // An invalid selector is a configuration error, not a silent default: the
-    // operator's typo must fail closed instead of picking a provider they
-    // never asked for. Checked here (the single provider-assembly point both
-    // the stdio and per-request paths go through) because `Config` parses
-    // without failing and records the invalid value instead.
-    if let Some(raw) = &config.ai_provider_invalid {
-        return Err(GrokSearchError::InvalidConfig(format!(
-            "GROK_SEARCH_AI_PROVIDER must be one of \"deepseek\", \"grok\", or \"openai_compatible\"; got \"{raw}\""
-        )));
-    }
+    // An invalid selector is a configuration error, not a silent default.
+    // Checked here (the single provider-assembly point both the stdio and
+    // per-request paths go through) because `Config` parses without failing
+    // and records the invalid value instead.
+    validate_ai_provider_selector(config)?;
 
     let ai: Arc<dyn AiProvider> = match config.ai_provider {
         // DeepSeek OEM via TokenHub Messages. The operator-fixed TokenHub
