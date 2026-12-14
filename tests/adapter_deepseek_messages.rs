@@ -362,3 +362,76 @@ fn failed_search_results_contribute_no_sources_and_flag_search_failed() {
     assert!(resp.evidence.search_failed);
     assert!(resp.sources.is_empty());
 }
+
+// ── HTTP-200 top-level errors: transport success is not generation success ─
+
+// An HTTP-200 Messages body can still carry a top-level provider error; that
+// is a provider failure, never a verifiable answer (spec #2).
+#[test]
+fn embedded_top_level_error_is_a_provider_failure() {
+    let raw = json!({
+        "type": "error",
+        "error": {
+            "type": "api_error",
+            "message": "The web search backend is temporarily unavailable"
+        }
+    });
+    let err = parse_deepseek_messages(&raw).expect_err("embedded errors are failures");
+    assert!(
+        matches!(err, grok_search_rs::error::GrokSearchError::Provider(_)),
+        "expected a provider failure, got: {err}"
+    );
+    assert!(err.to_string().contains("temporarily unavailable"), "{err}");
+}
+
+// TokenHub business-error bodies carry the 6-digit code instead of an
+// Anthropic error type; still an embedded top-level provider error.
+#[test]
+fn embedded_business_error_body_is_a_provider_failure() {
+    let raw = json!({
+        "error": { "code": "429100", "message": "rate limited, retry later" }
+    });
+    let err = parse_deepseek_messages(&raw).expect_err("embedded errors are failures");
+    assert!(
+        matches!(err, grok_search_rs::error::GrokSearchError::Provider(_)),
+        "expected a provider failure, got: {err}"
+    );
+    assert!(err.to_string().contains("429100"), "{err}");
+}
+
+// An embedded authentication error names itself so the service can report
+// deepseek_auth_error instead of a generic provider failure.
+#[test]
+fn embedded_authentication_error_is_an_auth_failure() {
+    let raw = json!({
+        "type": "error",
+        "error": {
+            "type": "authentication_error",
+            "message": "invalid x-api-key"
+        }
+    });
+    let err = parse_deepseek_messages(&raw).expect_err("embedded errors are failures");
+    assert!(
+        matches!(err, grok_search_rs::error::GrokSearchError::Auth(_)),
+        "expected an auth failure, got: {err}"
+    );
+}
+
+// A body that is not a Messages payload at all is a parse failure.
+#[test]
+fn non_message_body_is_a_parse_failure() {
+    for raw in [
+        json!(["unexpected", "array"]),
+        json!({
+            "type": "message_delta",
+            "delta": { "stop_reason": "end_turn" }
+        }),
+    ] {
+        let err = parse_deepseek_messages(&raw)
+            .expect_err("a non-message body is not a search response");
+        assert!(
+            matches!(err, grok_search_rs::error::GrokSearchError::Parse(_)),
+            "expected a parse failure, got: {err}"
+        );
+    }
+}

@@ -2707,7 +2707,7 @@ fn ai_error_reason(provider: AiProviderKind, err: &GrokSearchError) -> String {
             format!("{prefix}_client_tool_call_required ({names})")
         }
         GrokSearchError::Timeout(_) => format!("{prefix}_timeout"),
-        GrokSearchError::OAuth(_) => format!("{prefix}_auth_error"),
+        GrokSearchError::Auth(_) | GrokSearchError::OAuth(_) => format!("{prefix}_auth_error"),
         GrokSearchError::Parse(_) => format!("{prefix}_parse_error"),
         _ => format!("{prefix}_provider_error"),
     }

@@ -260,7 +260,10 @@ pub(crate) async fn post_ai_json(
     }
 }
 
-fn redact_ai_error(
+/// Redact every configured secret from an AI error's text. Shared by the wire
+/// path (`post_ai_json` failures) and providers that surface upstream text
+/// after the wire call succeeded (e.g. DeepSeek's HTTP-200 embedded errors).
+pub(crate) fn redact_ai_error(
     error: GrokSearchError,
     tokens: &[String],
     session_id: Option<&reqwest::header::HeaderValue>,

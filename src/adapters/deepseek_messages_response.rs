@@ -1,5 +1,5 @@
 use crate::adapters::sources::dedupe_sources;
-use crate::error::Result;
+use crate::error::{GrokSearchError, Result};
 use crate::model::search::{SearchEvidence, SearchResponse};
 use crate::model::source::{is_junk_title, Source};
 use serde_json::Value;
@@ -17,8 +17,18 @@ const PROVIDER_LABEL: &str = "deepseek_oem";
 /// answer, planning narration, or an incomplete response ending at another
 /// tool call — every such shape is returned as data with truthful evidence,
 /// and the Verifiable Answer gate in the service decides whether it counts.
-/// Only responses that are not Messages payloads at all are errors.
+/// Two shapes are errors rather than data: an HTTP-200 body carrying a
+/// top-level provider error (a failed call, whatever the transport status
+/// said) and a body that is not a Messages payload at all.
 pub fn parse_deepseek_messages(raw: &Value) -> Result<SearchResponse> {
+    if let Some(error) = embedded_top_level_error(raw) {
+        return Err(error);
+    }
+    if !is_message_payload(raw) {
+        return Err(GrokSearchError::Parse(
+            "DeepSeek Messages response was not a message payload".to_string(),
+        ));
+    }
     let mut text_parts: Vec<String> = Vec::new();
     let mut sources: Vec<Source> = Vec::new();
     let mut searched = false;
@@ -148,4 +158,44 @@ fn is_valid_web_url(url: &str) -> bool {
         }
         Err(_) => false,
     }
+}
+
+/// Recognize a top-level provider error embedded in an HTTP-200 Messages
+/// body: either the Anthropic error envelope (`type: "error"` plus an
+/// `error` object) or TokenHub's business-error body (a lone `error` object
+/// carrying a 6-digit code). Transport success alone must not hide these —
+/// the call failed. An authentication error names itself so the service can
+/// report `deepseek_auth_error` instead of a generic provider failure.
+fn embedded_top_level_error(raw: &Value) -> Option<GrokSearchError> {
+    if !raw.is_object() {
+        return None;
+    }
+    let error = raw.get("error")?;
+    let kind = error
+        .get("type")
+        .and_then(Value::as_str)
+        .or_else(|| error.get("code").and_then(Value::as_str))
+        .unwrap_or("error");
+    let detail = error
+        .get("message")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .unwrap_or_else(|| error.to_string());
+    let text = format!("DeepSeek Messages response carried a top-level error ({kind}): {detail}");
+    Some(if kind.contains("auth") {
+        GrokSearchError::Auth(text)
+    } else {
+        GrokSearchError::Provider(text)
+    })
+}
+
+/// A Messages search response is a JSON object of `type: "message"` (the type
+/// field is tolerated as absent for lenient gateways, but no other shape is a
+/// search response — e.g. a streaming `message_delta` frame is not).
+fn is_message_payload(raw: &Value) -> bool {
+    raw.is_object()
+        && matches!(
+            raw.get("type").and_then(Value::as_str),
+            None | Some("message")
+        )
 }

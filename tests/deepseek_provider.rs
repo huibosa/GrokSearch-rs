@@ -258,6 +258,34 @@ async fn wire_normalizes_knowledge_only_responses_as_unsearched() {
     server.join().unwrap();
 }
 
+// An HTTP-200 body carrying a top-level provider error is a failed call, not
+// a verifiable answer — and redaction keeps the key out of the surfaced
+// error text even when the upstream message echoes it back.
+#[tokio::test]
+async fn wire_fails_embedded_http_200_errors_without_leaking_the_key() {
+    let body = json!({
+        "type": "error",
+        "error": {
+            "type": "api_error",
+            "message": "rejected request from th-secret-key: search backend down"
+        }
+    });
+    let (url, server) = gateway(vec![(200, body)]);
+    let provider = DeepSeekProvider::new(
+        url,
+        "th-secret-key",
+        "deepseek/deepseek-flash",
+        Duration::from_secs(5),
+    );
+    let error = provider
+        .search(&sample_request())
+        .await
+        .expect_err("embedded HTTP-200 errors are provider failures");
+    assert!(error.to_string().contains("search backend down"), "{error}");
+    assert!(!error.to_string().contains("th-secret-key"), "{error}");
+    server.join().unwrap();
+}
+
 // Grok-specific settings (model, endpoint, session, web-search and X-search
 // toggles, OAuth mode) have no effect under DeepSeek selection: the request
 // goes to the TokenHub endpoint with the TokenHub model and the documented

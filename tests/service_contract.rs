@@ -666,6 +666,77 @@ async fn deepseek_verifiable_shape_returns_success_without_fallback() {
     assert_eq!(*calls.lock().expect("calls lock"), 1);
 }
 
+// HTTP-200 responses carrying top-level provider errors fail the selected
+// AI call; the service names them with provider-prefixed reasons — an
+// embedded authentication error is deepseek_auth_error, not a generic
+// provider failure.
+#[tokio::test]
+async fn deepseek_error_kinds_map_to_provider_prefixed_reasons() {
+    let cases: Vec<(fn() -> GrokSearchError, &str)> = vec![
+        (
+            || {
+                GrokSearchError::Provider(
+                    "DeepSeek Messages response carried a top-level error: api_error".to_string(),
+                )
+            },
+            "deepseek_provider_error",
+        ),
+        (
+            || GrokSearchError::Auth("invalid x-api-key".to_string()),
+            "deepseek_auth_error",
+        ),
+        (
+            || GrokSearchError::Parse("invalid DeepSeek Messages JSON".to_string()),
+            "deepseek_parse_error",
+        ),
+    ];
+    for (make_error, expected_reason) in cases {
+        let service = SearchService::fake_custom(
+            Some(Arc::new(FailingAiProvider(make_error))),
+            Arc::new(CountingSourceProvider::default()),
+            None,
+            [
+                ("GROK_SEARCH_AI_PROVIDER", "deepseek"),
+                ("TOKENHUB_API_KEY", "fake-tokenhub"),
+                ("GROK_SEARCH_FALLBACK_SOURCES", "4"),
+            ],
+        );
+        let output = service
+            .web_search(WebSearchInput {
+                query: "tokio deadline patterns".to_string(),
+                ..Default::default()
+            })
+            .await
+            .expect("fallback output");
+        assert_eq!(
+            output.fallback_reason.as_deref(),
+            Some(expected_reason),
+            "{expected_reason}"
+        );
+        assert_eq!(output.search_provider, "source_fallback", "{expected_reason}");
+        assert!(
+            output.content.contains("DeepSeek"),
+            "{expected_reason}: {}",
+            output.content
+        );
+        assert!(
+            !output.content.contains("Grok"),
+            "{expected_reason}: {}",
+            output.content
+        );
+    }
+}
+
+// A fake AI provider failing with a freshly built error on every call.
+struct FailingAiProvider(fn() -> GrokSearchError);
+
+#[async_trait]
+impl AiProvider for FailingAiProvider {
+    async fn search(&self, _request: &SearchRequest) -> Result<SearchResponse> {
+        Err((self.0)())
+    }
+}
+
 #[tokio::test]
 async fn web_search_falls_back_to_tavily_when_grok_has_no_sources() {
     let source_provider = CountingSourceProvider::default();

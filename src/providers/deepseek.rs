@@ -88,6 +88,21 @@ impl DeepSeekProvider {
             &[ANTHROPIC_VERSION],
         )
         .await?;
-        parse_deepseek_messages(&raw)
+        // Adapter-level errors (HTTP-200 embedded provider errors, non-message
+        // bodies) surface upstream text after the wire call already succeeded,
+        // so they go through the same secret redaction as wire failures.
+        match parse_deepseek_messages(&raw) {
+            Ok(response) => Ok(response),
+            Err(err) => {
+                let token = tokio::time::timeout_at(deadline, self.credential.bearer_token_at(0))
+                    .await
+                    .ok()
+                    .and_then(|result| result.ok());
+                Err(match token {
+                    Some(token) => crate::providers::http::redact_ai_error(err, &[token], None),
+                    None => err,
+                })
+            }
+        }
     }
 }
