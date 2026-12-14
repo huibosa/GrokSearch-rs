@@ -118,6 +118,49 @@ fn invalid_ai_provider_value_fails_service_construction() {
     );
 }
 
+// A blank Grok key is no credential: kept as `Some("")` it would construct a
+// Grok provider that sends an empty bearer token and 401s on every call,
+// instead of failing closed at construction like any other missing key.
+#[test]
+fn blank_grok_key_reads_as_absent_and_fails_selected_grok_construction() {
+    for raw in ["", "   "] {
+        let cfg = Config::from_env_map([
+            ("GROK_SEARCH_AI_PROVIDER", "grok"),
+            ("GROK_SEARCH_API_KEY", raw),
+        ]);
+        assert_eq!(cfg.grok_api_key, None, "raw value {raw:?} must read as absent");
+
+        let error = grok_search_rs::service::SearchService::new(cfg)
+            .err()
+            .expect("grok selection with a blank key must fail closed");
+        assert!(
+            error.to_string().contains("GROK_SEARCH_API_KEY"),
+            "{}",
+            error
+        );
+    }
+
+    // Valid credentials still read through untouched.
+    let valid = Config::from_env_map([
+        ("GROK_SEARCH_AI_PROVIDER", "grok"),
+        ("GROK_SEARCH_API_KEY", "xai-real"),
+    ]);
+    assert_eq!(valid.grok_api_key.as_deref(), Some("xai-real"));
+
+    // Unselected-provider behavior is unchanged: a blank Grok key never
+    // matters under the default deepseek selection, which still names its own
+    // missing key.
+    let deepseek = Config::from_env_map([("GROK_SEARCH_API_KEY", "")]);
+    let error = grok_search_rs::service::SearchService::new(deepseek)
+        .err()
+        .expect("deepseek without a TokenHub key must still fail");
+    assert!(
+        error.to_string().contains("TOKENHUB_API_KEY"),
+        "{}",
+        error
+    );
+}
+
 #[test]
 fn ai_provider_and_tokenhub_config_load_from_toml_with_env_precedence() {
     let dir = tempdir().unwrap();

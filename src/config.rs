@@ -438,7 +438,14 @@ impl Config {
             ai_provider,
             ai_provider_invalid,
             grok_api_url: normalize_v1_base(&get(&map, "GROK_SEARCH_URL", "https://api.x.ai")),
-            grok_api_key: map.get("GROK_SEARCH_API_KEY").cloned(),
+            // Blank means absent, like every other key: an empty or
+            // whitespace-only Grok key is no credential, and kept as
+            // `Some("")` it would construct a provider that sends an empty
+            // bearer token and 401s on every call instead of failing closed.
+            grok_api_key: map
+                .get("GROK_SEARCH_API_KEY")
+                .cloned()
+                .filter(|value| !value.trim().is_empty()),
             grok_auth_mode,
             grok_auth_file: map
                 .get("GROK_SEARCH_AUTH_FILE")
