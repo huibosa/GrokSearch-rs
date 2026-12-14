@@ -77,8 +77,12 @@ async fn async_main() -> anyhow::Result<()> {
 
     // Detect interactive run with missing credentials and print a friendly
     // onboarding guide instead of a cryptic error. MCP clients always pipe
-    // stdio, so a TTY here means the user ran the binary directly.
-    if cfg.grok_auth_mode == AuthMode::ApiKey
+    // stdio, so a TTY here means the user ran the binary directly. The guide
+    // describes Grok setup, so it only fits a Grok selection; any other
+    // selection falls through to the direct missing-credential error, which
+    // names the key the selected provider actually needs.
+    if cfg.ai_provider == config::AiProviderKind::Grok
+        && cfg.grok_auth_mode == AuthMode::ApiKey
         && cfg.grok_api_key.is_none()
         && std::io::stdin().is_terminal()
     {

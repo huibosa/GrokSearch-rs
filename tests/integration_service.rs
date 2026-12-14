@@ -6,7 +6,7 @@
 //!   GROK_SEARCH_E2E_CHAT_MODEL=grok-4.3 \
 //!   cargo test --test integration_service -- --ignored --nocapture
 
-use grok_search_rs::config::{Config, Transport};
+use grok_search_rs::config::{AiProviderKind, Config};
 use grok_search_rs::model::tool::WebSearchInput;
 use grok_search_rs::service::SearchService;
 
@@ -19,13 +19,14 @@ async fn full_service_web_search_via_chat_completions() {
         std::env::var("GROK_SEARCH_E2E_CHAT_MODEL").unwrap_or_else(|_| "grok-4.3-fast".to_string());
 
     let config = Config::from_env_map([
+        ("GROK_SEARCH_AI_PROVIDER", "openai_compatible"),
         ("OPENAI_COMPATIBLE_API_URL", url.as_str()),
         ("OPENAI_COMPATIBLE_API_KEY", key.as_str()),
         ("OPENAI_COMPATIBLE_MODEL", model.as_str()),
         ("TAVILY_ENABLED", "false"),
         ("FIRECRAWL_ENABLED", "false"),
     ]);
-    assert_eq!(config.transport, Transport::ChatCompletions);
+    assert_eq!(config.ai_provider, AiProviderKind::OpenAiCompatible);
 
     let svc = SearchService::new(config).expect("service");
     let out = svc
