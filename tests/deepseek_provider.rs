@@ -343,3 +343,252 @@ async fn grok_settings_are_inert_under_deepseek_selection() {
     );
     assert_eq!(captured.body["model"], "deepseek/deepseek-pro");
 }
+
+// ── End-to-end pipeline over sanitized fixtures ───────────────────────────
+//
+// Fixtures are sanitized excerpts of the tool-contract experiment shapes:
+// the wire response is served by the mock gateway, normalized by the real
+// adapter, judged by the real service gate, and degraded through the real
+// Source Provider chain.
+
+use grok_search_rs::model::search::SearchFilters;
+use grok_search_rs::model::source::FetchedPage;
+use grok_search_rs::model::tool::WebSearchInput;
+use grok_search_rs::service::{SearchService, SourceProvider};
+use std::sync::Arc;
+
+// Deterministic source provider for the degraded-path checks.
+struct FixedSourceProvider;
+
+#[async_trait::async_trait]
+impl SourceProvider for FixedSourceProvider {
+    async fn search_sources(
+        &self,
+        _query: &str,
+        max_results: usize,
+        _filters: &SearchFilters,
+    ) -> grok_search_rs::error::Result<Vec<grok_search_rs::model::source::Source>> {
+        Ok((0..max_results)
+            .map(|idx| {
+                grok_search_rs::model::source::Source::new(
+                    format!("https://source.example/fallback-{idx}"),
+                    "tavily",
+                )
+            })
+            .collect())
+    }
+
+    async fn fetch(&self, _url: &str) -> grok_search_rs::error::Result<FetchedPage> {
+        Ok(FetchedPage::text("fetched"))
+    }
+
+    async fn map(
+        &self,
+        _url: &str,
+        _max_results: usize,
+    ) -> grok_search_rs::error::Result<Vec<grok_search_rs::model::source::Source>> {
+        Ok(Vec::new())
+    }
+}
+
+fn deepseek_service_over_gateway(
+    url: &str,
+    extra_env: &[(&str, &str)],
+) -> SearchService {
+    SearchService::fake_custom(
+        Some(Arc::new(DeepSeekProvider::new(
+            url.to_string(),
+            "th-key",
+            "deepseek/deepseek-flash",
+            Duration::from_secs(10),
+        ))),
+        Arc::new(FixedSourceProvider),
+        None,
+        {
+            let mut vars: Vec<(String, String)> = vec![
+                ("GROK_SEARCH_AI_PROVIDER".to_string(), "deepseek".to_string()),
+                ("TOKENHUB_API_KEY".to_string(), "fake-tokenhub".to_string()),
+            ];
+            vars.extend(
+                extra_env
+                    .iter()
+                    .map(|(key, value)| (key.to_string(), value.to_string())),
+            );
+            vars
+        },
+    )
+}
+
+// The observed partial-failure shape: five-plus successful searches, then a
+// max_uses_exceeded error, then an end-turn answer citing results. The
+// Verifiable Answer gate still passes — the failed operation contributes no
+// source, no label, and no fallback.
+#[tokio::test]
+async fn web_search_accepts_partial_search_failure_with_cited_evidence() {
+    let body: Value = serde_json::from_str(include_str!(
+        "fixtures/deepseek/verifiable_partial_failure.json"
+    ))
+    .expect("fixture parses");
+    let (url, server) = gateway(vec![(200, body)]);
+    let service = deepseek_service_over_gateway(&url, &[("GROK_SEARCH_EXTRA_SOURCES", "0")]);
+
+    let output = service
+        .web_search(WebSearchInput {
+            query: "tokenhub deepseek web search documentation".to_string(),
+            ..Default::default()
+        })
+        .await
+        .expect("verifiable answer");
+
+    assert!(!output.fallback_used, "{}", output.content);
+    assert_eq!(output.search_provider, "deepseek_oem");
+    assert_eq!(output.fallback_reason, None);
+    // Adjacent text blocks are newline-joined, never fused.
+    assert!(
+        output
+            .content
+            .contains("I'll look this up.\n## Official documentation"),
+        "{}",
+        output.content
+    );
+    // Four unique canonical results (the #1/#2/#3 citation fragments are
+    // stripped and deduplicated); the max_uses_exceeded search contributed
+    // nothing.
+    assert_eq!(output.sources_count, 4, "{:?}", output.sources);
+    // The answer's bare URLs label their results cited and rank them first;
+    // the un-cited hit stays raw and trails them. One cited URL carries a
+    // #2 fragment in the answer text and still matches its canonicalized
+    // result.
+    let evidence: Vec<_> = output
+        .sources
+        .iter()
+        .map(|source| (source.url.as_str(), source.evidence.as_deref()))
+        .collect();
+    assert_eq!(
+        evidence,
+        vec![
+            (
+                "https://cloud.tencent.com/document/product/1823/132358",
+                Some("cited")
+            ),
+            (
+                "https://cloud.tencent.com/document/product/1823/132248",
+                Some("cited")
+            ),
+            (
+                "https://cloud.tencent.com/document/product/1823/135874",
+                Some("cited")
+            ),
+            ("https://www.tencentcloud.com/document/product/1300/80633", None),
+        ]
+    );
+    assert!(output
+        .sources
+        .iter()
+        .all(|source| source.provider == "deepseek_oem"));
+    // Opaque encrypted citation content never becomes source content.
+    assert!(output
+        .sources
+        .iter()
+        .all(|source| source.content.as_deref() != Some("<redacted-opaque>")));
+    server.join().unwrap();
+}
+
+// A knowledge-only HTTP-200 answer (no search action at all) is not a
+// Verifiable Answer: the unchanged Source Provider chain serves the degraded
+// path with the truthful deepseek_no_search reason.
+#[tokio::test]
+async fn web_search_routes_knowledge_only_answers_to_source_fallback() {
+    let body: Value = serde_json::from_str(include_str!(
+        "fixtures/deepseek/no_search_knowledge_only.json"
+    ))
+    .expect("fixture parses");
+    let (url, server) = gateway(vec![(200, body)]);
+    let service =
+        deepseek_service_over_gateway(&url, &[("GROK_SEARCH_FALLBACK_SOURCES", "3")]);
+
+    let output = service
+        .web_search(WebSearchInput {
+            query: "tokio timeout_at deadline".to_string(),
+            ..Default::default()
+        })
+        .await
+        .expect("fallback output");
+
+    assert!(output.fallback_used);
+    assert_eq!(output.search_provider, "source_fallback");
+    assert_eq!(
+        output.fallback_reason.as_deref(),
+        Some("deepseek_no_search"),
+        "{}",
+        output.content
+    );
+    assert!(output.content.contains("DeepSeek"), "{}", output.content);
+    assert!(!output.content.contains("Grok"), "{}", output.content);
+    assert!(output
+        .sources
+        .iter()
+        .all(|source| source.provider == "tavily_fallback"));
+    assert_eq!(output.sources_count, 3);
+    server.join().unwrap();
+}
+
+// Cited and opened evidence survives used_sources_only and leads the list —
+// the response budget's head-preservation contract holds for DeepSeek
+// evidence exactly as for the other providers.
+#[tokio::test]
+async fn web_search_keeps_cited_and_opened_evidence_under_used_sources_only() {
+    let body: Value = serde_json::from_str(include_str!(
+        "fixtures/deepseek/verifiable_cited_opened.json"
+    ))
+    .expect("fixture parses");
+    let (url, server) = gateway(vec![(200, body)]);
+    let service = deepseek_service_over_gateway(
+        &url,
+        &[
+            ("GROK_SEARCH_USED_SOURCES_ONLY", "true"),
+            ("GROK_SEARCH_EXTRA_SOURCES", "0"),
+        ],
+    );
+
+    let output = service
+        .web_search(WebSearchInput {
+            query: "rust url parse canonicalization".to_string(),
+            ..Default::default()
+        })
+        .await
+        .expect("verifiable answer");
+
+    assert!(!output.fallback_used);
+    let evidence: Vec<_> = output
+        .sources
+        .iter()
+        .map(|source| (source.url.as_str(), source.evidence.as_deref()))
+        .collect();
+    // Both answer-cited results (one bare, one via its #2 fragment) lead
+    // with `cited`; the opened page is the same URL as the first cited
+    // result (cited outranks opened); the raw hit is dropped from the
+    // used-only view but stays in the cache for get_sources.
+    assert_eq!(
+        evidence,
+        vec![
+            ("https://docs.rs/url/latest/url/", Some("cited")),
+            (
+                "https://servo.github.io/rust-url/url/index.html",
+                Some("cited")
+            ),
+        ]
+    );
+    // The failed page open contributed no source.
+    assert!(output
+        .sources
+        .iter()
+        .all(|source| source.url != "https://broken.example/missing"));
+    // get_sources still serves the full cached set, raw hit included.
+    let cached = service
+        .get_sources(&output.session_id, 0, None)
+        .await
+        .expect("cached sources");
+    assert_eq!(cached.sources_count, 3, "{:?}", cached.sources);
+    server.join().unwrap();
+}
