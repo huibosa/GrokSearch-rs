@@ -697,7 +697,6 @@ pub const CONFIG_TEMPLATE: &str = r#"# grok-search-rs global configuration
 # inferred from credentials: setting or removing a key does not switch it.
 # ai_provider       = "deepseek"      # deepseek | grok | openai_compatible
 #                                     # default: deepseek (DeepSeek OEM via TokenHub Messages)
-# tokenhub_api_key   = "th-..."        # TokenHub key — required when ai_provider = "deepseek"
 # tokenhub_api_url   = "https://tokenhub.tencentmaas.com"
 #                                     # Singapore region: https://tokenhub-intl.tencentmaas.com
 # tokenhub_model     = "deepseek/deepseek-flash"
