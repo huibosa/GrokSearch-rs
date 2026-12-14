@@ -63,17 +63,32 @@ const SECRET_ENV_KEYS: &[&str] = &[
     "EXA_API_KEY",
     "GITHUB_TOKEN",
     "OPENAI_COMPATIBLE_API_KEY",
-    "OPENAI_COMPATIBLE_API_URL",
-    "OPENAI_COMPATIBLE_MODEL",
     "GROK_SEARCH_AUTH_MODE",
     "GROK_SEARCH_AUTH_FILE",
+    // TokenHub credential for the DeepSeek OEM provider. The endpoint and
+    // model (`TOKENHUB_API_URL` / `TOKENHUB_MODEL`) are non-secret operator
+    // knobs and stay operator-fixed; only the key is a per-request secret.
+    "TOKENHUB_API_KEY",
 ];
 
 /// Request header -> config env key overlay. Header names match on a
 /// case-insensitive basis (axum lowercases header names).
 const HEADER_TO_ENV: &[(&str, &str)] = &[
+    // Non-secret: selects the AI Search Provider for this request. Absent
+    // header -> the operator default (`GROK_SEARCH_AI_PROVIDER`, itself
+    // defaulting to deepseek). An invalid value is rejected directly by the
+    // request handler, never silently defaulted.
+    ("x-grok-ai-provider", "GROK_SEARCH_AI_PROVIDER"),
     ("x-grok-api-key", "GROK_SEARCH_API_KEY"),
     ("x-grok-session-id", "GROK_SEARCH_SESSION_ID"),
+    // TokenHub key for the DeepSeek OEM provider. There is deliberately no
+    // TokenHub URL or model header: the credentialed TokenHub request must
+    // not be redirectable to a caller-chosen host or model.
+    ("x-tokenhub-api-key", "TOKENHUB_API_KEY"),
+    // OpenAI-compatible gateway key. Like TokenHub, the gateway URL and model
+    // stay operator-fixed (`OPENAI_COMPATIBLE_API_URL` / `_MODEL` survive in
+    // the operator base env); only the key travels per request.
+    ("x-openai-compatible-api-key", "OPENAI_COMPATIBLE_API_KEY"),
     ("x-tavily-api-key", "TAVILY_API_KEY"),
     ("x-firecrawl-api-key", "FIRECRAWL_API_KEY"),
     ("x-tinyfish-api-key", "TINYFISH_API_KEY"),
@@ -691,6 +706,14 @@ mod tests {
             header_for_env("GROK_SEARCH_API_KEY"),
             Some("x-grok-api-key")
         );
+        assert_eq!(
+            header_for_env("TOKENHUB_API_KEY"),
+            Some("x-tokenhub-api-key")
+        );
+        assert_eq!(
+            header_for_env("OPENAI_COMPATIBLE_API_KEY"),
+            Some("x-openai-compatible-api-key")
+        );
         // Stripped but header-less: the warning falls back to the short form.
         assert_eq!(header_for_env("GROK_SEARCH_AUTH_FILE"), None);
     }
@@ -728,6 +751,176 @@ mod tests {
                 .grok_session_id,
             None
         );
+    }
+
+    #[test]
+    fn request_config_selects_provider_from_header() {
+        use crate::config::AiProviderKind;
+        // Absent header -> the operator default; unset means deepseek.
+        assert_eq!(
+            request_config(&base(), &headers(&[]), None).ai_provider,
+            AiProviderKind::Deepseek
+        );
+        // Each accepted value selects its provider, case-insensitively.
+        for (header, expected) in [
+            ("deepseek", AiProviderKind::Deepseek),
+            ("grok", AiProviderKind::Grok),
+            ("openai_compatible", AiProviderKind::OpenAiCompatible),
+            ("GROK", AiProviderKind::Grok),
+        ] {
+            let cfg = request_config(&base(), &headers(&[("X-Grok-AI-Provider", header)]), None);
+            assert_eq!(cfg.ai_provider, expected, "header value {header}");
+            assert_eq!(cfg.ai_provider_invalid, None, "header value {header}");
+        }
+        // The header overlays the operator default; blank stays with it.
+        let mut env = base();
+        env.insert("GROK_SEARCH_AI_PROVIDER".to_string(), "grok".to_string());
+        assert_eq!(
+            request_config(&env, &headers(&[]), None).ai_provider,
+            AiProviderKind::Grok
+        );
+        assert_eq!(
+            request_config(
+                &env,
+                &headers(&[("X-Grok-AI-Provider", "openai_compatible")]),
+                None
+            )
+            .ai_provider,
+            AiProviderKind::OpenAiCompatible
+        );
+        assert_eq!(
+            request_config(&env, &headers(&[("X-Grok-AI-Provider", "  ")]), None).ai_provider,
+            AiProviderKind::Grok
+        );
+    }
+
+    #[test]
+    fn invalid_provider_header_is_rejected_not_silently_defaulted() {
+        // A typo'd selector must surface as an invalid selection carried to
+        // service construction (fail-closed), never as a silent default.
+        let cfg = request_config(&base(), &headers(&[("X-Grok-AI-Provider", "claude")]), None);
+        assert_eq!(cfg.ai_provider_invalid.as_deref(), Some("claude"));
+        let operator = {
+            let mut env = base();
+            env.insert("GROK_SEARCH_AI_PROVIDER".to_string(), "grok".to_string());
+            request_config(&env, &headers(&[("X-Grok-AI-Provider", "deep-seek")]), None)
+        };
+        assert_eq!(operator.ai_provider_invalid.as_deref(), Some("deep-seek"));
+    }
+
+    #[test]
+    fn tokenhub_key_comes_only_from_the_request_header() {
+        let cfg = request_config(
+            &base(),
+            &headers(&[("X-TokenHub-Api-Key", "th-caller")]),
+            None,
+        );
+        assert_eq!(cfg.tokenhub_api_key.as_deref(), Some("th-caller"));
+        // Blank header -> absent (the operator default, which is "no key").
+        assert_eq!(
+            request_config(&base(), &headers(&[("X-TokenHub-Api-Key", "  ")]), None)
+                .tokenhub_api_key,
+            None
+        );
+        // A server-side TokenHub key is a secret: stripped from the operator
+        // base env, it can never leak into a keyless tenant request.
+        let mut server_env = base();
+        server_env.insert("TOKENHUB_API_KEY".to_string(), "th-SERVER".to_string());
+        let sanitized = strip_secrets(server_env);
+        assert_eq!(
+            request_config(&sanitized, &headers(&[]), None).tokenhub_api_key,
+            None,
+            "server TokenHub key must not survive into a keyless request"
+        );
+        // But the caller's header still works on the sanitized base.
+        assert_eq!(
+            request_config(
+                &sanitized,
+                &headers(&[("X-TokenHub-Api-Key", "th-caller")]),
+                None
+            )
+            .tokenhub_api_key
+            .as_deref(),
+            Some("th-caller")
+        );
+    }
+
+    #[test]
+    fn tokenhub_key_has_a_header_name_for_the_startup_warning() {
+        assert_eq!(
+            header_for_env("TOKENHUB_API_KEY"),
+            Some("x-tokenhub-api-key")
+        );
+    }
+
+    #[test]
+    fn openai_compatible_selection_builds_from_operator_endpoint_and_caller_key() {
+        // The compat gateway URL and model are operator-fixed (not stripped:
+        // they are not secrets), the key is the caller's own.
+        let mut env = base();
+        env.insert(
+            "OPENAI_COMPATIBLE_API_URL".to_string(),
+            "http://127.0.0.1:9/v1".to_string(),
+        );
+        env.insert(
+            "OPENAI_COMPATIBLE_MODEL".to_string(),
+            "operator-compat-model".to_string(),
+        );
+        // A server-side compat key is still a secret and stays stripped.
+        env.insert(
+            "OPENAI_COMPATIBLE_API_KEY".to_string(),
+            "sk-SERVER".to_string(),
+        );
+        let sanitized = strip_secrets(env);
+        let cfg = request_config(
+            &sanitized,
+            &headers(&[
+                ("X-Grok-AI-Provider", "openai_compatible"),
+                ("X-Openai-Compatible-Api-Key", "sk-caller"),
+            ]),
+            None,
+        );
+        assert_eq!(
+            cfg.openai_compatible_api_url.as_deref(),
+            Some("http://127.0.0.1:9/v1"),
+            "operator compat endpoint must survive as the request default"
+        );
+        assert_eq!(
+            cfg.openai_compatible_model.as_deref(),
+            Some("operator-compat-model"),
+            "operator compat model must survive as the request default"
+        );
+        assert_eq!(
+            cfg.openai_compatible_api_key.as_deref(),
+            Some("sk-caller"),
+            "the caller's compat key must come from the header, never the server env"
+        );
+        let service = SearchService::for_request(
+            crate::providers::http::build_client(std::time::Duration::from_secs(5)),
+            Arc::new(Mutex::new(SourceCache::new(8))),
+            cfg,
+        );
+        assert!(
+            service.is_ok(),
+            "openai_compatible selection must build on the request path"
+        );
+
+        // Selecting compat without the key fails closed with a missing-config
+        // error (mapped to 401 by the request handler), never a substitution.
+        let no_key = request_config(
+            &sanitized,
+            &headers(&[("X-Grok-AI-Provider", "openai_compatible")]),
+            None,
+        );
+        let err = match SearchService::for_request(
+            crate::providers::http::build_client(std::time::Duration::from_secs(5)),
+            Arc::new(Mutex::new(SourceCache::new(8))),
+            no_key,
+        ) {
+            Ok(_) => panic!("missing compat key must fail closed"),
+            Err(err) => err,
+        };
+        assert!(matches!(err, GrokSearchError::MissingConfig(_)), "{err}");
     }
 
     #[test]
