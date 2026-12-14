@@ -289,6 +289,160 @@ async fn wire_fails_embedded_http_200_errors_without_leaking_the_key() {
     server.join().unwrap();
 }
 
+// The adapter-error redaction path must redact every configured TokenHub key,
+// not only keyring entry zero: an upstream error can echo whichever key it saw
+// (or any other entry), so a multi-key ring cannot leak through this path.
+#[tokio::test]
+async fn wire_fails_embedded_errors_without_leaking_non_current_keyring_entries() {
+    let body = json!({
+        "type": "error",
+        "error": {
+            "type": "api_error",
+            "message": "rejected th-first-secret and th-second-secret: backend down"
+        }
+    });
+    let (url, server) = gateway(vec![(200, body)]);
+    let provider = DeepSeekProvider::new(
+        url,
+        // A multi-entry TokenHub keyring: whichever key signed the request,
+        // the error text names both.
+        "th-first-secret,th-second-secret",
+        "deepseek/deepseek-flash",
+        Duration::from_secs(5),
+    );
+    let error = provider
+        .search(&sample_request())
+        .await
+        .expect_err("embedded HTTP-200 errors are provider failures");
+    assert!(error.to_string().contains("backend down"), "{error}");
+    assert!(error.to_string().contains("<REDACTED>"), "{error}");
+    assert!(
+        !error.to_string().contains("th-first-secret")
+            && !error.to_string().contains("th-second-secret"),
+        "a configured keyring entry leaked through the adapter-error path: {error}"
+    );
+    server.join().unwrap();
+}
+
+// TokenHub reports an invalid or unauthorized key with a plain HTTP 401/403.
+// On the selected provider's path those are authentication/authorization
+// failures, not generic provider failures — the existing service mapping then
+// reports deepseek_auth_error.
+#[tokio::test]
+async fn wire_classifies_http_401_403_as_authentication_failures() {
+    for status in [401, 403] {
+        let (url, server) = gateway(vec![(status, json!({"error": "invalid api key"}))]);
+        let provider = DeepSeekProvider::new(
+            url,
+            "th-key",
+            "deepseek/deepseek-flash",
+            Duration::from_secs(5),
+        );
+        let error = provider
+            .search(&sample_request())
+            .await
+            .expect_err("HTTP 401/403 must fail the call");
+        assert!(
+            matches!(error, grok_search_rs::error::GrokSearchError::Auth(_)),
+            "HTTP {status} must be an authentication failure, got: {error}"
+        );
+        assert!(
+            error.to_string().contains(&format!("HTTP {status}")),
+            "{error}"
+        );
+        server.join().unwrap();
+    }
+}
+
+// Non-auth provider failures keep their classification: a 429 rate limit and a
+// 500 server error stay provider failures (the service's transient retry
+// ladder depends on the status, not the variant, and must be untouched).
+#[tokio::test]
+async fn wire_keeps_non_auth_statuses_as_provider_failures() {
+    for status in [429, 500] {
+        let (url, server) = gateway(vec![(status, json!({"error": "try later"}))]);
+        let provider = DeepSeekProvider::new(
+            url,
+            "th-key",
+            "deepseek/deepseek-flash",
+            Duration::from_secs(5),
+        );
+        let error = provider
+            .search(&sample_request())
+            .await
+            .expect_err("non-auth statuses must still fail the call");
+        assert!(
+            matches!(error, grok_search_rs::error::GrokSearchError::Provider(_)),
+            "HTTP {status} must stay a provider failure, got: {error}"
+        );
+        server.join().unwrap();
+    }
+}
+
+// Rotation semantics survive the classification: a 401 on the first key still
+// rotates to the next configured key, and a working second key makes the call
+// succeed.
+#[tokio::test]
+async fn wire_still_rotates_keys_on_http_401() {
+    let (url, server) = gateway(vec![
+        (401, json!({"error": "bad key"})),
+        (200, happy_response()),
+    ]);
+    let provider = DeepSeekProvider::new(
+        url,
+        "th-first,th-second",
+        "deepseek/deepseek-flash",
+        Duration::from_secs(5),
+    );
+    let response = provider
+        .search(&sample_request())
+        .await
+        .expect("rotation to the second key must succeed");
+    assert!(!response.content.is_empty());
+    let captured = server.join().unwrap();
+    assert_eq!(captured.len(), 2, "both configured keys must be tried");
+}
+
+// A deadline that is already spent before the call fails the request before
+// the wire: no upstream body — embedded error or otherwise — is ever read, so
+// nothing but the bounded timeout error can surface.
+#[tokio::test]
+async fn wire_with_a_spent_deadline_never_surfaces_upstream_detail() {
+    let body = json!({
+        "type": "error",
+        "error": {
+            "type": "authentication_error",
+            "message": "invalid x-api-key: th-secret-key rejected"
+        }
+    });
+    let (url, server) = gateway(vec![(200, body)]);
+    let provider = DeepSeekProvider::new(
+        url,
+        "th-secret-key",
+        "deepseek/deepseek-flash",
+        Duration::from_secs(5),
+    );
+    let error = provider
+        .search_with_deadline(
+            &sample_request(),
+            tokio::time::Instant::now() - Duration::from_millis(1),
+        )
+        .await
+        .expect_err("a spent deadline must fail the call");
+    assert!(
+        matches!(error, grok_search_rs::error::GrokSearchError::Timeout(_)),
+        "a spent deadline must be a timeout failure, got: {error}"
+    );
+    assert!(
+        !error.to_string().contains("th-secret-key")
+            && !error.to_string().contains("invalid x-api-key"),
+        "unredacted upstream detail surfaced: {error}"
+    );
+    // The gateway is never contacted: the scripted response is never served, so
+    // the listener thread is still parked on accept() — nothing to join.
+    drop(server);
+}
+
 // Grok-specific settings (model, endpoint, session, web-search and X-search
 // toggles, OAuth mode) have no effect under DeepSeek selection: the request
 // goes to the TokenHub endpoint with the TokenHub model and the documented
@@ -413,6 +567,43 @@ async fn doctor_probes_and_describes_only_the_selected_deepseek_provider() {
         captured.headers.get("x-api-key").map(String::as_str),
         Some("th-key")
     );
+}
+
+// An embedded authentication error is classified as an Auth failure, and
+// redaction must reach that variant too: an upstream that echoes the TokenHub
+// key back in its error message cannot leak it into doctor.detail. Before the
+// fix only Provider/Timeout/Parse were redacted, so this exact path leaked.
+#[tokio::test]
+async fn doctor_redacts_embedded_authentication_errors_that_echo_the_key() {
+    let body = json!({
+        "type": "error",
+        "error": {
+            "type": "authentication_error",
+            "message": "invalid x-api-key: th-doctor-secret is not a valid key"
+        }
+    });
+    let (url, server) = gateway(vec![(200, body)]);
+    let config = grok_search_rs::config::Config::from_env_map([
+        ("GROK_SEARCH_AI_PROVIDER", "deepseek"),
+        ("TOKENHUB_API_KEY", "th-doctor-secret"),
+        ("TOKENHUB_API_URL", url.as_str()),
+        ("TAVILY_ENABLED", "false"),
+        ("FIRECRAWL_ENABLED", "false"),
+        ("TINYFISH_ENABLED", "false"),
+        ("EXA_ENABLED", "false"),
+    ]);
+
+    let service = grok_search_rs::service::SearchService::new(config).expect("service builds");
+    let report = service.doctor().await;
+
+    assert_eq!(report["ai"]["reachable"], false, "{report}");
+    let detail = report["ai"]["detail"].as_str().expect("probe detail");
+    assert!(detail.contains("<REDACTED>"), "{report}");
+    assert!(
+        !report.to_string().contains("th-doctor-secret"),
+        "doctor leaked the configured key: {report}"
+    );
+    server.join().unwrap();
 }
 
 // ── End-to-end pipeline over sanitized fixtures ───────────────────────────
@@ -603,6 +794,62 @@ async fn web_search_routes_knowledge_only_answers_to_source_fallback() {
         .iter()
         .all(|source| source.provider == "tavily_fallback"));
     assert_eq!(output.sources_count, 3);
+    server.join().unwrap();
+}
+
+// Through the existing service mapping: a TokenHub HTTP 401 fails the selected
+// provider and the degraded result names deepseek_auth_error, not the generic
+// deepseek_provider_error.
+#[tokio::test]
+async fn web_search_maps_http_401_to_deepseek_auth_error() {
+    let (url, server) = gateway(vec![(401, json!({"error": "invalid api key"}))]);
+    let service = deepseek_service_over_gateway(&url, &[("GROK_SEARCH_FALLBACK_SOURCES", "3")]);
+
+    let output = service
+        .web_search(WebSearchInput {
+            query: "tokio deadline patterns".to_string(),
+            ..Default::default()
+        })
+        .await
+        .expect("fallback output");
+
+    assert!(output.fallback_used, "{}", output.content);
+    assert_eq!(
+        output.fallback_reason.as_deref(),
+        Some("deepseek_auth_error"),
+        "{}",
+        output.content
+    );
+    assert_eq!(output.search_provider, "source_fallback");
+    server.join().unwrap();
+}
+
+// TokenHub's numeric business authentication code (401xxx, mirroring HTTP 401)
+// embedded in an HTTP-200 body is an authentication failure end to end: the
+// service names deepseek_auth_error, and the echoed key is redacted.
+#[tokio::test]
+async fn web_search_maps_numeric_business_auth_code_to_deepseek_auth_error() {
+    let body = json!({
+        "error": { "code": 401001, "message": "invalid api key: th-key rejected" }
+    });
+    let (url, server) = gateway(vec![(200, body)]);
+    let service = deepseek_service_over_gateway(&url, &[("GROK_SEARCH_FALLBACK_SOURCES", "3")]);
+
+    let output = service
+        .web_search(WebSearchInput {
+            query: "tokio deadline patterns".to_string(),
+            ..Default::default()
+        })
+        .await
+        .expect("fallback output");
+
+    assert!(output.fallback_used, "{}", output.content);
+    assert_eq!(
+        output.fallback_reason.as_deref(),
+        Some("deepseek_auth_error"),
+        "{}",
+        output.content
+    );
     server.join().unwrap();
 }
 

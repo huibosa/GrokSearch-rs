@@ -226,6 +226,7 @@ pub(crate) async fn post_ai_json(
             Ok(value) => return Ok(value),
             Err(mut failure) => {
                 failure.error = redact_ai_error(failure.error, &tokens, session_id);
+                failure.error = classify_auth_status(&scheme, failure.status, failure.error);
                 if failure
                     .status
                     .is_some_and(crate::providers::keyring::is_key_scoped_status)
@@ -260,6 +261,29 @@ pub(crate) async fn post_ai_json(
     }
 }
 
+/// Reclassify an upstream HTTP status as an authentication failure on the
+/// `x-api-key` path. TokenHub's Anthropic-compatible Messages endpoint reports
+/// an invalid (401) or unauthorized (403) key as a plain status error, which
+/// `send_json` normalizes to `Provider`; classifying it as `Auth` here lets the
+/// service mapping report `deepseek_auth_error` for the selected provider
+/// instead of a generic provider failure. Scoped to the `x-api-key` path on
+/// purpose: Bearer-path providers (Grok, OpenAI-compatible) keep their
+/// existing `Provider` classification, and the status-driven rotation and
+/// transient-retry ladder above are untouched — 401/403 are neither transient
+/// nor retried.
+fn classify_auth_status(
+    scheme: &AiAuthScheme,
+    status: Option<u16>,
+    error: GrokSearchError,
+) -> GrokSearchError {
+    match (scheme, status, error) {
+        (AiAuthScheme::XApiKey, Some(401 | 403), GrokSearchError::Provider(text)) => {
+            GrokSearchError::Auth(text)
+        }
+        (_, _, other) => other,
+    }
+}
+
 /// Redact every configured secret from an AI error's text. Shared by the wire
 /// path (`post_ai_json` failures) and providers that surface upstream text
 /// after the wire call succeeded (e.g. DeepSeek's HTTP-200 embedded errors).
@@ -288,6 +312,7 @@ pub(crate) fn redact_ai_error(
         GrokSearchError::Provider(text) => GrokSearchError::Provider(redact(text)),
         GrokSearchError::Timeout(text) => GrokSearchError::Timeout(redact(text)),
         GrokSearchError::Parse(text) => GrokSearchError::Parse(redact(text)),
+        GrokSearchError::Auth(text) => GrokSearchError::Auth(redact(text)),
         other => other,
     }
 }

@@ -279,10 +279,11 @@ fn embedded_top_level_error(raw: &Value) -> Option<GrokSearchError> {
         return None;
     }
     let error = raw.get("error")?;
+    let code = error.get("code").and_then(business_code_text);
     let kind = error
         .get("type")
         .and_then(Value::as_str)
-        .or_else(|| error.get("code").and_then(Value::as_str))
+        .or(code.as_deref())
         .unwrap_or("error");
     let detail = error
         .get("message")
@@ -290,11 +291,32 @@ fn embedded_top_level_error(raw: &Value) -> Option<GrokSearchError> {
         .map(str::to_string)
         .unwrap_or_else(|| error.to_string());
     let text = format!("DeepSeek Messages response carried a top-level error ({kind}): {detail}");
-    Some(if kind.contains("auth") {
+    let authentication =
+        kind.contains("auth") || code.as_deref().is_some_and(is_business_auth_code);
+    Some(if authentication {
         GrokSearchError::Auth(text)
     } else {
         GrokSearchError::Provider(text)
     })
+}
+
+/// A TokenHub business code's text. The 6-digit code arrives as a JSON number
+/// or a numeric string; both spellings describe the same failure, so both are
+/// surfaced (and both are checked for authentication below).
+fn business_code_text(value: &Value) -> Option<String> {
+    match value {
+        Value::String(text) => Some(text.clone()),
+        Value::Number(number) => Some(number.to_string()),
+        _ => None,
+    }
+}
+
+/// TokenHub business codes are 6-digit numbers whose first three digits mirror
+/// the HTTP status. The documented authentication family is `401xxx` (e.g.
+/// `401002` = invalid API key); `400xxx` parameter errors, `402xxx`
+/// service-not-enabled, and `429xxx` rate limits stay provider failures.
+fn is_business_auth_code(code: &str) -> bool {
+    matches!(code.parse::<u64>(), Ok(401_000..=401_999))
 }
 
 /// A Messages search response is a JSON object of `type: "message"` (the type
