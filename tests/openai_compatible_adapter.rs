@@ -356,6 +356,7 @@ fn fake_provider_search(_req: &SearchRequest) -> GrokResult<SearchResponse> {
     Ok(SearchResponse {
         content: String::new(),
         sources: vec![],
+        evidence: Default::default(),
     })
 }
 

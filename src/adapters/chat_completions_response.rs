@@ -1,5 +1,6 @@
 use crate::adapters::sources::{dedupe_sources, extract_inline_bracket_citations, rank_used_first};
 use crate::error::{GrokSearchError, Result};
+use crate::model::search::SearchEvidence;
 use crate::model::search::SearchResponse;
 use crate::model::source::Source;
 use serde_json::Value;
@@ -88,7 +89,22 @@ pub fn parse_chat_completions(raw: &Value) -> Result<SearchResponse> {
         ));
     }
 
-    Ok(SearchResponse { content, sources })
+    // Chat Completions carries no structural search evidence (retrieval, when
+    // the gateway does it, is invisible), so only the completion status is
+    // observable: `stop` is a finished turn; a length cut, a tool call, a
+    // content filter, or an absent marker is not.
+    Ok(SearchResponse {
+        content,
+        sources,
+        evidence: SearchEvidence {
+            searched: false,
+            search_failed: false,
+            end_turn: raw
+                .pointer("/choices/0/finish_reason")
+                .and_then(Value::as_str)
+                == Some("stop"),
+        },
+    })
 }
 
 /// OpenAI emits `url_citation` annotations for what the answer cites. A

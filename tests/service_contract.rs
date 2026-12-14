@@ -1,6 +1,6 @@
 use async_trait::async_trait;
 use grok_search_rs::error::{GrokSearchError, Result};
-use grok_search_rs::model::search::{SearchFilters, SearchRequest, SearchResponse};
+use grok_search_rs::model::search::{SearchEvidence, SearchFilters, SearchRequest, SearchResponse};
 use grok_search_rs::model::source::{FetchedPage, Source};
 use grok_search_rs::model::tool::WebSearchInput;
 use grok_search_rs::service::{AiProvider, SearchService, SourceProvider};
@@ -106,6 +106,7 @@ impl AiProvider for EmptySourcesAiProvider {
         Ok(SearchResponse {
             content: "This answer has no verifiable sources.".to_string(),
             sources: Vec::new(),
+            evidence: SearchEvidence::default(),
         })
     }
 }
@@ -227,6 +228,7 @@ impl AiProvider for CompatAnswerAiProvider {
                 "https://example.com/compat-native",
                 "openai_compatible",
             )],
+            evidence: SearchEvidence::default(),
         })
     }
 }
@@ -352,6 +354,13 @@ impl AiProvider for FakeDeepSeekAiProvider {
             content: "DeepSeek answered with verified sources.".to_string(),
             sources: vec![Source::new("https://docs.example/deepseek", "deepseek_oem")
                 .with_title("DeepSeek docs")],
+            // A structurally complete, actually-searched response: the shape
+            // the DeepSeek Verifiable Answer gate requires.
+            evidence: SearchEvidence {
+                searched: true,
+                end_turn: true,
+                ..Default::default()
+            },
         })
     }
 }
@@ -456,6 +465,288 @@ async fn web_search_deepseek_fallback_reason_names_the_selected_provider() {
         .iter()
         .all(|source| source.provider == "tavily_fallback"));
 }
+
+// A fake selected DeepSeek provider returning a fixed normalized response,
+// recording how often the AI seam was invoked.
+struct DeepSeekShapeAiProvider {
+    response: SearchResponse,
+    calls: Arc<Mutex<usize>>,
+}
+
+#[async_trait]
+impl AiProvider for DeepSeekShapeAiProvider {
+    async fn search(&self, _request: &SearchRequest) -> Result<SearchResponse> {
+        *self.calls.lock().expect("calls lock") += 1;
+        Ok(self.response.clone())
+    }
+}
+
+fn deepseek_shape_service(response: SearchResponse) -> (SearchService, Arc<Mutex<usize>>) {
+    let calls = Arc::new(Mutex::new(0));
+    let service = SearchService::fake_custom(
+        Some(Arc::new(DeepSeekShapeAiProvider {
+            response,
+            calls: calls.clone(),
+        })),
+        Arc::new(CountingSourceProvider::default()),
+        None,
+        [
+            ("GROK_SEARCH_AI_PROVIDER", "deepseek"),
+            ("TOKENHUB_API_KEY", "fake-tokenhub"),
+            ("GROK_SEARCH_FALLBACK_SOURCES", "4"),
+        ],
+    );
+    (service, calls)
+}
+
+// A native source shaped like the DeepSeek adapter's output.
+fn deepseek_source(url: &str) -> Source {
+    Source::new(url, "deepseek_oem").with_title("DeepSeek docs")
+}
+
+// The Verifiable Answer matrix (spec #2 / ticket #4): an HTTP-successful
+// DeepSeek response is only a Verifiable Answer when it carries an actual
+// search action, ends its turn, has substantive text, and keeps at least one
+// valid native source. Every other shape routes through the unchanged Source
+// Provider fallback with a truthful, selected-provider-prefixed reason.
+#[tokio::test]
+async fn deepseek_unverifiable_shapes_use_source_fallback_with_distinct_reasons() {
+    let searched = SearchEvidence {
+        searched: true,
+        end_turn: true,
+        ..Default::default()
+    };
+    let cases: Vec<(&str, SearchResponse, &str)> = vec![
+        (
+            "knowledge-only answer without a search action",
+            SearchResponse {
+                content: "Tokio offers timeout_at, from memory.".to_string(),
+                sources: vec![deepseek_source("https://docs.example/tokio/time")],
+                evidence: SearchEvidence {
+                    end_turn: true,
+                    ..Default::default()
+                },
+            },
+            "deepseek_no_search",
+        ),
+        (
+            "planning-only narration (\"I'll search\")",
+            SearchResponse {
+                content: "I'll look that up on the web.".to_string(),
+                sources: Vec::new(),
+                evidence: SearchEvidence {
+                    end_turn: true,
+                    ..Default::default()
+                },
+            },
+            "deepseek_no_search",
+        ),
+        (
+            "incomplete response ending at a tool call",
+            SearchResponse {
+                content: "Searching for that now.".to_string(),
+                sources: vec![deepseek_source("https://docs.example/tokio/time")],
+                evidence: SearchEvidence {
+                    searched: true,
+                    end_turn: false,
+                    ..Default::default()
+                },
+            },
+            "deepseek_incomplete_response",
+        ),
+        (
+            "searched and complete but no substantive text",
+            SearchResponse {
+                content: String::new(),
+                sources: vec![deepseek_source("https://docs.example/tokio/time")],
+                evidence: searched,
+            },
+            "deepseek_content_empty",
+        ),
+        (
+            "searched and complete, no valid native sources",
+            SearchResponse {
+                content: "Tokio offers `timeout_at`.".to_string(),
+                sources: Vec::new(),
+                evidence: searched,
+            },
+            "deepseek_sources_empty",
+        ),
+        (
+            "every search operation failed",
+            SearchResponse {
+                content: "Tokio offers `timeout_at`, from memory.".to_string(),
+                sources: Vec::new(),
+                evidence: SearchEvidence {
+                    searched: true,
+                    search_failed: true,
+                    end_turn: true,
+                },
+            },
+            "deepseek_search_failed",
+        ),
+    ];
+
+    for (label, response, expected_reason) in cases {
+        let (service, calls) = deepseek_shape_service(response);
+        let output = service
+            .web_search(WebSearchInput {
+                query: "tokio deadline patterns".to_string(),
+                ..Default::default()
+            })
+            .await
+            .unwrap_or_else(|err| panic!("{label}: {err}"));
+
+        assert!(output.fallback_used, "{label}");
+        assert_eq!(output.search_provider, "source_fallback", "{label}");
+        assert_eq!(
+            output.fallback_reason.as_deref(),
+            Some(expected_reason),
+            "{label}"
+        );
+        assert!(
+            !output.content.contains("Grok"),
+            "{label}: {}",
+            output.content
+        );
+        assert!(
+            output.content.contains("DeepSeek"),
+            "{label}: {}",
+            output.content
+        );
+        // Unchanged Source Provider fallback labels and budgets: the source
+        // chain serves the degraded path (tavily_fallback), and any native
+        // sources the response carried keep their deepseek_oem label exactly
+        // as on the success path.
+        assert!(!output.sources.is_empty(), "{label}: no fallback sources");
+        assert!(
+            output.sources.iter().all(|source| {
+                source.provider == "tavily_fallback" || source.provider == "deepseek_oem"
+            }),
+            "{label}: {:?}",
+            output.sources
+        );
+        assert!(
+            output
+                .sources
+                .iter()
+                .any(|source| source.provider == "tavily_fallback"),
+            "{label}: the source chain must serve the degraded path: {:?}",
+            output.sources
+        );
+        // No AI-to-AI fallback: the selected provider is consulted exactly
+        // once; only the source chain serves the degraded path.
+        assert_eq!(*calls.lock().expect("calls lock"), 1, "{label}");
+    }
+}
+
+// The positive controls of the same gate: a structurally searched, complete,
+// substantive answer with valid native sources is a Verifiable Answer and is
+// returned as a deepseek_oem success, not routed to fallback.
+#[tokio::test]
+async fn deepseek_verifiable_shape_returns_success_without_fallback() {
+    let (service, calls) = deepseek_shape_service(SearchResponse {
+        content: "Tokio offers `timeout_at` for deadline-bounded calls.".to_string(),
+        sources: vec![deepseek_source("https://docs.example/tokio/time")],
+        evidence: SearchEvidence {
+            searched: true,
+            end_turn: true,
+            ..Default::default()
+        },
+    });
+    let output = service
+        .web_search(WebSearchInput {
+            query: "tokio deadline patterns".to_string(),
+            ..Default::default()
+        })
+        .await
+        .expect("verifiable answer");
+
+    assert!(!output.fallback_used);
+    assert_eq!(output.search_provider, "deepseek_oem");
+    assert_eq!(output.fallback_reason, None);
+    assert!(output
+        .sources
+        .iter()
+        .any(|source| source.provider == "deepseek_oem"));
+    assert_eq!(*calls.lock().expect("calls lock"), 1);
+}
+
+// HTTP-200 responses carrying top-level provider errors fail the selected
+// AI call; the service names them with provider-prefixed reasons — an
+// embedded authentication error is deepseek_auth_error, not a generic
+// provider failure.
+#[tokio::test]
+async fn deepseek_error_kinds_map_to_provider_prefixed_reasons() {
+    type ErrorCase = (fn() -> GrokSearchError, &'static str);
+    let cases: Vec<ErrorCase> = vec![
+        (
+            || {
+                GrokSearchError::Provider(
+                    "DeepSeek Messages response carried a top-level error: api_error".to_string(),
+                )
+            },
+            "deepseek_provider_error",
+        ),
+        (
+            || GrokSearchError::Auth("invalid x-api-key".to_string()),
+            "deepseek_auth_error",
+        ),
+        (
+            || GrokSearchError::Parse("invalid DeepSeek Messages JSON".to_string()),
+            "deepseek_parse_error",
+        ),
+    ];
+    for (make_error, expected_reason) in cases {
+        let service = SearchService::fake_custom(
+            Some(Arc::new(FailingAiProvider(make_error))),
+            Arc::new(CountingSourceProvider::default()),
+            None,
+            [
+                ("GROK_SEARCH_AI_PROVIDER", "deepseek"),
+                ("TOKENHUB_API_KEY", "fake-tokenhub"),
+                ("GROK_SEARCH_FALLBACK_SOURCES", "4"),
+            ],
+        );
+        let output = service
+            .web_search(WebSearchInput {
+                query: "tokio deadline patterns".to_string(),
+                ..Default::default()
+            })
+            .await
+            .expect("fallback output");
+        assert_eq!(
+            output.fallback_reason.as_deref(),
+            Some(expected_reason),
+            "{expected_reason}"
+        );
+        assert_eq!(
+            output.search_provider, "source_fallback",
+            "{expected_reason}"
+        );
+        assert!(
+            output.content.contains("DeepSeek"),
+            "{expected_reason}: {}",
+            output.content
+        );
+        assert!(
+            !output.content.contains("Grok"),
+            "{expected_reason}: {}",
+            output.content
+        );
+    }
+}
+
+// A fake AI provider failing with a freshly built error on every call.
+struct FailingAiProvider(fn() -> GrokSearchError);
+
+#[async_trait]
+impl AiProvider for FailingAiProvider {
+    async fn search(&self, _request: &SearchRequest) -> Result<SearchResponse> {
+        Err((self.0)())
+    }
+}
+
 #[tokio::test]
 async fn web_search_falls_back_to_tavily_when_grok_has_no_sources() {
     let source_provider = CountingSourceProvider::default();
@@ -699,6 +990,7 @@ impl AiProvider for MetadataOnlyAiProvider {
                 "https://grok.example/cited".to_string(),
                 "grok_responses",
             )],
+            evidence: SearchEvidence::default(),
         })
     }
 }
@@ -1466,6 +1758,11 @@ impl AiProvider for VerifiableAiProvider {
         Ok(SearchResponse {
             content: "verified answer".to_string(),
             sources: vec![Source::new("https://primary.example/a", "grok_responses")],
+            evidence: SearchEvidence {
+                searched: true,
+                end_turn: true,
+                ..Default::default()
+            },
         })
     }
 }
