@@ -1,4 +1,4 @@
-# Caddy site for the docker-compose deploy. Automatic HTTPS via Let's Encrypt.
+# Caddy site for the docker-compose.caddy.yml HTTPS deploy. Automatic HTTPS via Let's Encrypt.
 # Gateway-style path routing: each backend service lives under its own path
 # prefix, so a single host can front many MCP (and other) services.
 #

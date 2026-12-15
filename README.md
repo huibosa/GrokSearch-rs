@@ -313,12 +313,26 @@ cargo build --profile release-http --features http    # release-http => panic=un
 GROK_MCP_BIND=127.0.0.1:8080 target/release-http/grok-search-rs --http   # bind loopback; terminate TLS upstream
 ```
 
-Put a TLS‑terminating reverse proxy (e.g. Caddy) in front. The repo ships a `Dockerfile`,
-`Dockerfile.deploy` (runtime‑only, multi‑arch `amd64`/`arm64` — cross‑compile the binaries
-first with `scripts/build-deploy-dist.sh`; ideal for low‑RAM hosts), `docker-compose.yml`, and `Caddyfile`
-for a one‑command deploy with automatic HTTPS. Set `MCP_HOSTNAME` (your domain or a
-`<dashed-ip>.sslip.io` name) via the environment or a git‑ignored `.env` — **not** in the
-repo.
+For local agents on one machine, the default `docker-compose.yml` runs the
+Streamable HTTP service on loopback port `18080`:
+
+```bash
+docker compose up -d --build
+```
+
+Connect at `http://127.0.0.1:18080/mcp`; each client still sends its own provider
+keys as request headers.
+
+For an internet-facing deployment, put a TLS‑terminating reverse proxy (e.g. Caddy) in front.
+The repo ships `docker-compose.caddy.yml` and `Caddyfile` for a one‑command deploy with
+automatic HTTPS, plus `Dockerfile.deploy` (runtime‑only, multi‑arch `amd64`/`arm64` —
+cross‑compile the binaries first with `scripts/build-deploy-dist.sh`; ideal for low‑RAM
+hosts). Set `MCP_HOSTNAME` (your domain or a `<dashed-ip>.sslip.io` name) via the environment
+or a git‑ignored `.env` — **not** in the repo:
+
+```bash
+MCP_HOSTNAME=your-domain.example.com docker compose -f docker-compose.caddy.yml up -d --build
+```
 
 Connect a client the same way as the hosted instance ([Quick Start](#quick-start)), pointing
 `url` at your own host (`https://<your-host>/groksearch_rs/mcp`).
